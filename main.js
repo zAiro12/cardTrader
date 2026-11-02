@@ -2,7 +2,9 @@ const API_BASE = ((window.APP_CONFIG && window.APP_CONFIG.apiBase) || '').replac
 const BUILD_VERSION = (window.APP_CONFIG && window.APP_CONFIG.buildVersion) || '';
 
 const VIEW_KEY = 'cardtrader-view';
-const CARD_CACHE_KEY = 'cardtrader-scryfall-v1';
+const CARD_CACHE_KEY = 'cardtrader-scryfall-v3';
+const RARITY_ORDER = ['C', 'U', 'R', 'M', 'L'];
+const OTHER_RARITY = 'Altro';
 const VIEW_FIELDS = [
   'filter', 'q', 'sort', 'dir', 'groupBy', 'collapsed',
   'rarityFilter', 'expansionFilter', 'colorFilter',
@@ -83,7 +85,7 @@ Vue.createApp({
       const m = new Map();
       this.shown.forEach(b => {
         const k = this.groupBy === 'status' ? this.st(b).key
-          : this.groupBy === 'rarity' ? (this.rarityName(b) || '?')
+          : this.groupBy === 'rarity' ? this.rarityKey(b)
           : this.groupBy === 'color' ? this.colorGroup(b)
           : ((b.seller && b.seller.username) || 'Sconosciuto');
         if (!m.has(k)) m.set(k, []);
@@ -92,13 +94,12 @@ Vue.createApp({
       if (this.groupBy === 'status')
         return this.STATUSES.filter(s => m.has(s.key)).map(s => mk(s.key, s.label, m.get(s.key)));
       if (this.groupBy === 'rarity') {
-        const names = { C: 'Common (C)', U: 'Uncommon (U)', R: 'Rara (R)', M: 'Mythic (M)', L: 'Land (L)', '?': 'Sconosciuta' };
-        return ['C', 'U', 'R', 'M', 'L', '?', ...[...m.keys()].filter(k => !names[k])]
-          .filter(k => m.has(k)).map(k => mk(k, names[k] || k, m.get(k)));
+        const names = { C: 'Common (C)', U: 'Uncommon (U)', R: 'Rara (R)', M: 'Mythic (M)', L: 'Land (L)', [OTHER_RARITY]: 'Altro' };
+        return [...RARITY_ORDER, OTHER_RARITY].filter(k => m.has(k)).map(k => mk(k, names[k], m.get(k)));
       }
       if (this.groupBy === 'color') {
-        const order = [...this.COLORS.map(c => c.key), 'multicolor', 'land'];
-        const label = k => k === 'multicolor' ? 'Multicolore' : k === 'land' ? 'Terre' : this.colorLabel(k);
+        const order = [...this.COLORS.map(c => c.key), 'multicolor', 'other'];
+        const label = k => k === 'multicolor' ? 'Multicolore' : k === 'other' ? 'Altro' : this.colorLabel(k);
         return order.filter(k => m.has(k)).map(k => mk(k, label(k), m.get(k)));
       }
       return [...m].sort((a, b) => b[1].length - a[1].length).map(([k, v]) => mk(k, k, v));
@@ -107,10 +108,8 @@ Vue.createApp({
       return [...new Set(this.box.map(b => b.seller && b.seller.username).filter(Boolean))].sort();
     },
     rarities() {
-      const order = ['C', 'U', 'R', 'M', 'L'];
-      const rank = r => (order.includes(r) ? order.indexOf(r) : order.length);
-      return [...new Set(this.box.map(b => this.rarityName(b)).filter(Boolean))]
-        .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, 'it'));
+      const present = new Set(this.box.map(b => this.rarityKey(b)));
+      return [...RARITY_ORDER, OTHER_RARITY].filter(r => present.has(r));
     },
     expansions() {
       return [...new Set(this.box.map(b => this.expName(b)).filter(Boolean))]
@@ -144,7 +143,7 @@ Vue.createApp({
     shown() {
       const q = this.q.toLowerCase();
       let l = this.box.filter(b => (this.filter === 'all' || this.st(b).key === this.filter) &&
-        (!this.rarityFilter || this.rarityName(b) === this.rarityFilter) &&
+        (!this.rarityFilter || this.rarityKey(b) === this.rarityFilter) &&
         (!this.expansionFilter || this.expName(b) === this.expansionFilter) &&
         (!this.colorFilter || this.cardColors(b).includes(this.colorFilter)) &&
         (!q || [b.name, this.expName(b), this.rarityName(b), b.seller && b.seller.username]
@@ -293,6 +292,10 @@ Vue.createApp({
       }
       return '';
     },
+    rarityKey(b) {
+      const rarity = this.rarityName(b);
+      return RARITY_ORDER.includes(rarity) ? rarity : OTHER_RARITY;
+    },
     rarityLabel(b) {
       return ({ C: 'Common', U: 'Uncommon', R: 'Rara', M: 'Mythic', L: 'Land' })[this.rarityName(b)] || this.rarityName(b);
     },
@@ -313,9 +316,10 @@ Vue.createApp({
           const j = await r.json();
           (j.data || []).forEach(card => {
             const face = (card.card_faces || [])[0] || {};
-            info[card.id] = { mana: card.mana_cost || face.mana_cost || '', type: card.type_line || face.type_line || '' };
+            info[card.id] = { mana: card.mana_cost || face.mana_cost || '', type: card.type_line || face.type_line || '',
+              ci: (card.produced_mana || card.color_identity || []).join('') };
           });
-          (j.not_found || []).forEach(card => { if (card.id) info[card.id] = { mana: '', type: '' }; });
+          (j.not_found || []).forEach(card => { if (card.id) info[card.id] = { mana: '', type: '', ci: '' }; });
           if (i + 75 < ids.length) await new Promise(resolve => setTimeout(resolve, 150));
         }
         this.cardInfo = info;
@@ -361,6 +365,10 @@ Vue.createApp({
       if (Array.isArray(cost)) cost = cost.map(value =>
         value && typeof value === 'object' ? value.value || value.name || value.symbol || '' : value).join('');
       else if (cost && typeof cost === 'object') cost = cost.value || cost.name || cost.symbol || '';
+      if (typeof cost !== 'string' && b.properties && b.properties.mtg_card_colors === 'L') {
+        const produced = (this.cardInfo[b.scryfall_id] || {}).ci;
+        if (produced) cost = produced.split('').map(c => `{${c}}`).join('');
+      }
       if (typeof cost !== 'string') return [];
 
       const tokens = cost.match(/\{([^}]+)\}|[0-9]+|[WUBRGCXYZTS]/gi) || [];
@@ -372,7 +380,13 @@ Vue.createApp({
     cardColors(b) {
       const sources = [b, b.blueprint, b.card, b.properties].filter(value => value && typeof value === 'object');
       let raw;
-      for (const source of sources) {
+      // Per le terre CardTrader indica solo "L": il colore è il mana prodotto secondo Scryfall
+      if (b.properties && b.properties.mtg_card_colors === 'L') {
+        const info = this.cardInfo[b.scryfall_id];
+        if (!info || info.ci === undefined) return [];
+        raw = info.ci || 'C';
+      }
+      for (const source of raw !== undefined ? [] : sources) {
         for (const key of ['colors', 'mana_colors', 'mtg_colors', 'color_identity', 'color', 'mana_color', 'mtg_color']) {
           if (source[key] !== undefined && source[key] !== null) {
             raw = source[key];
@@ -413,7 +427,7 @@ Vue.createApp({
       return Array.isArray(raw) && raw.length === 0 ? ['colorless'] : [];
     },
     colorGroup(b) {
-      if (this.rarityName(b) === 'L') return 'land';
+      if (this.rarityKey(b) === OTHER_RARITY) return 'other';
       const colors = this.cardColors(b);
       return colors.length > 1 ? 'multicolor' : colors[0] || 'colorless';
     },
