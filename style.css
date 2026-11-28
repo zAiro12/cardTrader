@@ -26,11 +26,18 @@
   .search-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
   .search-heading h2{margin:0 0 4px}
   .search-heading p{margin:0;color:#64748b}
-  .search-form{display:flex;gap:8px;margin:18px 0 10px}
+  .search-form{margin:18px 0 10px}
+  .search-main-row{display:flex;gap:8px}
   .search-form input{font-size:1rem}
+  .search-filters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:10px;padding:12px;background:#f8fafc;border-radius:10px}
+  .search-filters label{display:flex;flex-direction:column;gap:4px;min-width:0}
+  .search-filters label>span{color:#475569;font-size:.78rem;font-weight:700}
+  .search-filters select{width:100%;min-width:0}
+  .clear-filters{align-self:end}
   button:disabled{opacity:.58;cursor:not-allowed}
   .search-summary{margin:10px 0;color:#475569;font-weight:600}
   .search-summary span{color:#64748b;font-weight:400}
+  .search-price-warning{margin:8px 0;color:#92400e;font-size:.88rem}
   .card-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:14px}
   .search-card{overflow:hidden;border:1px solid #dbe3ee;border-radius:12px;background:#fff;box-shadow:0 3px 10px #0f172a12}
   .search-artwork{height:260px;overflow:hidden;background:#0f172a;display:flex;align-items:center;justify-content:center}
@@ -42,6 +49,7 @@
   .card-price{color:#15803d;white-space:nowrap}
   .search-card-body p{margin:7px 0;color:#64748b}
   .search-card-body .card-meta{min-height:2.4em;font-size:.86rem}
+  .search-card-body .market-detail{font-size:.8rem;color:#475569}
   .search-card-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px}
   .search-card-actions a{color:#2563eb;font-size:.9rem;text-decoration:none;font-weight:600}
   .load-more{display:flex;justify-content:center;margin-top:18px}
@@ -76,8 +84,10 @@
     input,select,button{font-size:16px}
     table{font-size:.9em}
     .search-heading{flex-direction:column}
-    .search-heading>button,.search-form button{width:100%}
-    .search-form{flex-direction:column}
+    .search-heading>button,.search-main-row button{width:100%}
+    .search-main-row{flex-direction:column}
+    .search-filters{grid-template-columns:1fr 1fr}
+    .clear-filters{width:100%}
     .card-grid{grid-template-columns:1fr}
     .search-artwork{height:230px}
   }

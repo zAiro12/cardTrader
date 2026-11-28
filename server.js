@@ -8,6 +8,9 @@ const { neon } = require('@neondatabase/serverless');
 const BASE = 'https://api.cardtrader.com/api/v2';
 const PUSH_DATA_FILE = path.join(__dirname, 'push-data.json');
 const PUSH_POLL_INTERVAL = 60_000;
+const CARDTRADER_CACHE_TTL = 30 * 60_000;
+const cardTraderCache = new Map();
+let marketplaceThrottle = Promise.resolve();
 function loadToken() {
   if (process.env.CARDTRADER_TOKEN) return process.env.CARDTRADER_TOKEN.trim();
   const tokenFile = path.join(__dirname, 'token.txt');
@@ -151,6 +154,103 @@ const STATUS_LABELS = {
   returned: 'Reso al venditore',
   cancelled: 'Annullato',
 };
+
+async function cardTraderFetch(path, timeout = 65_000) {
+  const response = await fetch(BASE + path, {
+    headers: { Authorization: 'Bearer ' + TOKEN, Accept: 'application/json' },
+    signal: AbortSignal.timeout(timeout),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const details = result.error || result.errors || `HTTP ${response.status}`;
+    throw new Error(`CardTrader: ${typeof details === 'string' ? details : JSON.stringify(details)}`);
+  }
+  return result;
+}
+
+async function cachedCardTrader(path, ttl = CARDTRADER_CACHE_TTL) {
+  const current = cardTraderCache.get(path);
+  if (current && current.expiresAt > Date.now()) return current.value;
+  const value = await cardTraderFetch(path);
+  cardTraderCache.set(path, { value, expiresAt: Date.now() + ttl });
+  return value;
+}
+
+async function throttledMarketplace(path) {
+  let release;
+  const previous = marketplaceThrottle;
+  marketplaceThrottle = new Promise(resolve => { release = resolve; });
+  await previous;
+  await new Promise(resolve => setTimeout(resolve, 110));
+  release();
+  return cachedCardTrader(path);
+}
+
+async function cardTraderPrices(cards, language, foil) {
+  const wantedBySet = new Map();
+  for (const card of cards) {
+    if (!card || typeof card !== 'object') continue;
+    const set = String(card.set || '').trim().toLowerCase();
+    const id = String(card.id || '').trim();
+    if (!/^[0-9a-f-]{36}$/i.test(id) || !/^[a-z0-9]{1,10}$/i.test(set)) continue;
+    if (!wantedBySet.has(set)) wantedBySet.set(set, new Set());
+    wantedBySet.get(set).add(id);
+  }
+
+  const expansions = await cachedCardTrader('/expansions', 6 * 60 * 60_000);
+  const expansionByCode = new Map((Array.isArray(expansions) ? expansions : [])
+    .filter(expansion => expansion.game_id === 1 && expansion.code)
+    .map(expansion => [String(expansion.code).toLowerCase(), expansion]));
+  const prices = {};
+  const issues = [];
+
+  await Promise.all([...wantedBySet].map(async ([setCode, wantedIds]) => {
+    const expansion = expansionByCode.get(setCode);
+    if (!expansion) {
+      issues.push(`Espansione non trovata su CardTrader: ${setCode.toUpperCase()}`);
+      return;
+    }
+    const blueprintPath = `/blueprints/export?expansion_id=${encodeURIComponent(expansion.id)}`;
+    const marketParams = new URLSearchParams({ expansion_id: String(expansion.id) });
+    if (language) marketParams.set('language', language);
+    if (foil === true || foil === false) marketParams.set('foil', String(foil));
+    const marketPath = `/marketplace/products?${marketParams}`;
+
+    try {
+      const [blueprints, marketplace] = await Promise.all([
+        cachedCardTrader(blueprintPath, 6 * 60 * 60_000),
+        throttledMarketplace(marketPath),
+      ]);
+      const blueprintByScryfall = new Map((Array.isArray(blueprints) ? blueprints : [])
+        .filter(blueprint => blueprint.scryfall_id && wantedIds.has(blueprint.scryfall_id))
+        .map(blueprint => [blueprint.scryfall_id, blueprint]));
+
+      for (const [scryfallId, blueprint] of blueprintByScryfall) {
+        const products = marketplace[String(blueprint.id)] || [];
+        const available = (Array.isArray(products) ? products : [])
+          .filter(product => product.quantity > 0 && product.price && Number.isFinite(Number(product.price.cents)));
+        if (!available.length) continue;
+        const cheapest = available.reduce((best, product) =>
+          Number(product.price.cents) < Number(best.price.cents) ? product : best);
+        prices[scryfallId] = {
+          blueprint_id: blueprint.id,
+          product_id: cheapest.id,
+          cents: Number(cheapest.price.cents),
+          currency: cheapest.price.currency || 'EUR',
+          quantity: Number(cheapest.quantity) || 0,
+          seller: cheapest.user && cheapest.user.username ? cheapest.user.username : '',
+          condition: cheapest.properties_hash && cheapest.properties_hash.condition
+            ? cheapest.properties_hash.condition : '',
+          foil: Boolean(cheapest.properties_hash && cheapest.properties_hash.mtg_foil),
+        };
+      }
+    } catch (error) {
+      issues.push(`${expansion.name || setCode}: ${error.message}`);
+    }
+  }));
+
+  return { prices, issues };
+}
 
 async function pollStatusChanges() {
   if (!PUSH_ENABLED || polling) return;
@@ -335,6 +435,29 @@ async function handler(req, res) {
       }
     }
     return sendJson(res, 404, { error: 'Endpoint push non trovato.' });
+  }
+  if (requestUrl.pathname === '/api/cardtrader/prices' && req.method === 'POST') {
+    if (!isSameOrigin(req)) {
+      req.resume();
+      return sendJson(res, 403, { error: 'Richiesta non autorizzata.' });
+    }
+    try {
+      const body = await readJson(req);
+      if (!Array.isArray(body.cards) || body.cards.length === 0 || body.cards.length > 30) {
+        return sendJson(res, 400, { error: 'Sono richieste da 1 a 30 stampe.' });
+      }
+      if (body.cards.some(card => !card || typeof card !== 'object')) {
+        return sendJson(res, 400, { error: 'Una o più stampe non hanno un formato valido.' });
+      }
+      const language = /^[a-z]{2}$/i.test(body.language || '') ? body.language.toLowerCase() : '';
+      const foil = body.foil === true || body.foil === false ? body.foil : null;
+      return sendJson(res, 200, await cardTraderPrices(body.cards, language, foil));
+    } catch (error) {
+      console.error('Recupero prezzi CardTrader non riuscito:', error.message);
+      return sendJson(res, error.status || 502, {
+        error: error.status ? error.message : 'Impossibile recuperare i prezzi da CardTrader.',
+      });
+    }
   }
   if (requestUrl.pathname.startsWith('/api/')) {
     try {

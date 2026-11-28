@@ -17,6 +17,10 @@ Vue.createApp({
     searchQuery: '', searchResults: [], wishlist: [], searchError: '',
     searchLoading: false, searchLoadingMore: false, searchAttempted: false,
     searchNextPage: '', searchTotal: 0,
+    searchRequestId: 0,
+    cardSets: [], searchSet: '', searchTreatment: '', searchRarity: '',
+    searchColor: '', searchLanguage: '', searchFoil: '', searchSort: 'released',
+    cardTraderLoading: false, cardTraderLoaded: 0, searchPriceError: '',
     buildVersion: BUILD_VERSION,
     canInstall: false, installPrompt: null,
     notificationSupported: 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window,
@@ -65,6 +69,7 @@ Vue.createApp({
   mounted() {
     this.loadList();
     this.loadBox();
+    this.loadCardSets();
     setInterval(() => this.loadBox(true), 5000);
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('service-worker.js')
@@ -87,7 +92,17 @@ Vue.createApp({
   },
   computed: {
     displayedCards() {
-      return this.searchMode === 'wishlist' ? this.wishlist : this.searchResults;
+      const cards = this.searchMode === 'wishlist' ? this.wishlist : this.searchResults;
+      if (this.searchSort === 'name') return cards.slice().sort((a, b) => a.name.localeCompare(b.name, 'it'));
+      if (this.searchSort === 'price') {
+        return cards.slice().sort((a, b) => {
+          const aPrice = this.cardTraderPriceValue(a);
+          const bPrice = this.cardTraderPriceValue(b);
+          if (aPrice === null || bPrice === null) return aPrice === bPrice ? 0 : aPrice === null ? 1 : -1;
+          return aPrice - bPrice;
+        });
+      }
+      return cards;
     },
     counts() { const c = {}; this.box.forEach(b => { const k = this.st(b).key; c[k] = (c[k] || 0) + 1; }); return c; },
     totalValue() {
@@ -185,30 +200,71 @@ Vue.createApp({
     }
   },
   methods: {
+    async loadCardSets() {
+      try {
+        const response = await fetch('https://api.scryfall.com/sets', {
+          headers: { Accept: 'application/json' },
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.details || `Scryfall ha risposto con errore ${response.status}.`);
+        this.cardSets = (payload.data || [])
+          .filter(set => set.code && set.digital !== true &&
+            !['token', 'memorabilia', 'minigame'].includes(set.set_type))
+          .map(set => ({ code: set.code, name: set.name, released_at: set.released_at || '' }))
+          .sort((a, b) => b.released_at.localeCompare(a.released_at));
+      } catch (error) {
+        console.warn('Espansioni Scryfall non disponibili:', error);
+      }
+    },
+    buildScryfallQuery() {
+      const parts = [this.searchQuery.trim() || '*'];
+      if (this.searchSet) parts.push(`e:${this.searchSet}`);
+      if (this.searchRarity) parts.push(`r:${this.searchRarity}`);
+      if (this.searchColor) parts.push(`c:${this.searchColor}`);
+      if (this.searchTreatment === 'borderless') parts.push('border:borderless');
+      if (this.searchTreatment === 'fullart') parts.push('is:full');
+      if (this.searchTreatment === 'showcase') parts.push('frame:showcase');
+      if (this.searchTreatment === 'extendedart') parts.push('frame:extendedart');
+      return parts.join(' ');
+    },
+    canSearchCards() {
+      return this.searchQuery.trim().length >= 2 || Boolean(this.searchSet);
+    },
+    clearSearchFilters() {
+      this.searchSet = '';
+      this.searchTreatment = '';
+      this.searchRarity = '';
+      this.searchColor = '';
+      this.searchLanguage = '';
+      this.searchFoil = '';
+      this.searchSort = 'released';
+    },
     async searchCards(more = false) {
       if (this.searchLoading || this.searchLoadingMore) return;
-      const query = this.searchQuery.trim();
       const nextPage = more ? this.searchNextPage : '';
-      if (!more && query.length < 2) {
-        this.searchError = 'Inserisci almeno due caratteri per cercare una carta.';
+      if (!more && !this.canSearchCards()) {
+        this.searchError = 'Inserisci almeno due caratteri oppure scegli un’espansione.';
         return;
       }
       if (more && !nextPage) return;
 
       if (more) this.searchLoadingMore = true;
       else {
+        this.searchRequestId += 1;
         this.searchLoading = true;
         this.searchResults = [];
         this.searchTotal = 0;
+        this.cardTraderLoaded = 0;
         this.searchNextPage = '';
         this.searchAttempted = true;
       }
       this.searchError = '';
+      this.searchPriceError = '';
       this.searchMode = 'results';
 
       try {
         const url = nextPage ||
-          `https://api.scryfall.com/cards/search?q=${encodeURIComponent(query)}&unique=prints&order=eur`;
+          `https://api.scryfall.com/cards/search?q=${encodeURIComponent(this.buildScryfallQuery())}&unique=prints&order=released`;
         const response = await fetch(url, { headers: { Accept: 'application/json' } });
         const payload = await response.json().catch(() => ({}));
         if (response.status === 404) {
@@ -224,6 +280,7 @@ Vue.createApp({
         this.searchResults = more ? [...this.searchResults, ...cards] : cards;
         this.searchTotal = payload.total_cards || this.searchResults.length;
         this.searchNextPage = payload.has_more ? payload.next_page : '';
+        this.loadCardTraderPrices(cards, this.searchRequestId);
       } catch (error) {
         this.searchError = `Ricerca non riuscita: ${error.message}`;
       } finally {
@@ -241,6 +298,7 @@ Vue.createApp({
         type_line: card.type_line || face.type_line || '',
         rarity: card.rarity || '',
         set_name: card.set_name || '',
+        set: card.set || '',
         collector_number: card.collector_number || '',
         image_normal: (card.image_uris && card.image_uris.normal) || (face.image_uris && face.image_uris.normal) || '',
         prices: {
@@ -250,7 +308,42 @@ Vue.createApp({
           usd_foil: prices.usd_foil || '',
         },
         scryfall_uri: card.scryfall_uri || `https://scryfall.com/card/${card.set}/${card.collector_number}`,
+        cardtrader: null,
       };
+    },
+    async loadCardTraderPrices(cards, requestId) {
+      if (!cards.length) return;
+      const foil = this.searchFoil === '' ? null : this.searchFoil === 'foil';
+      this.cardTraderLoading = true;
+      try {
+        for (let index = 0; index < cards.length; index += 24) {
+          const batch = cards.slice(index, index + 24);
+          const response = await fetch(API_BASE + '/api/cardtrader/prices', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({
+              cards: batch.map(card => ({ id: card.id, set: card.set })),
+              language: this.searchLanguage,
+              foil,
+            }),
+          });
+          const payload = await response.json().catch(() => ({}));
+          if (requestId !== this.searchRequestId) return;
+          if (!response.ok) throw new Error(payload.error || `CardTrader ha risposto con errore ${response.status}.`);
+          const prices = payload.prices || {};
+          this.searchResults = this.searchResults.map(card =>
+            prices[card.id] ? { ...card, cardtrader: prices[card.id] } : card);
+          this.cardTraderLoaded += Object.keys(prices).length;
+          if (payload.issues && payload.issues.length) {
+            this.searchPriceError = `Prezzi non disponibili per alcune stampe (${payload.issues.length}).`;
+          }
+        }
+      } catch (error) {
+        if (requestId !== this.searchRequestId) return;
+        this.searchPriceError = `Prezzi CardTrader non disponibili: ${error.message}`;
+      } finally {
+        if (requestId === this.searchRequestId) this.cardTraderLoading = false;
+      }
     },
     isSavedCard(card) {
       return this.wishlist.some(saved => saved.id === card.id);
@@ -267,13 +360,21 @@ Vue.createApp({
       return card.image_normal || '';
     },
     searchPrice(card) {
-      const prices = card.prices || {};
-      if (prices.eur) return `${Number(prices.eur).toLocaleString('it-IT', { minimumFractionDigits: 2 })} €`;
-      if (prices.eur_foil) return `${Number(prices.eur_foil).toLocaleString('it-IT', { minimumFractionDigits: 2 })} € foil`;
-      if (prices.usd) return `$${Number(prices.usd).toLocaleString('it-IT', { minimumFractionDigits: 2 })}`;
-      return 'Prezzo n/d';
+      const market = card.cardtrader;
+      if (!market) return this.cardTraderLoading ? 'Prezzo…' : 'Prezzo CT n/d';
+      const amount = Number(market.cents) / 100;
+      try {
+        return amount.toLocaleString('it-IT', { style: 'currency', currency: market.currency || 'EUR' });
+      } catch (error) {
+        return `${amount.toLocaleString('it-IT', { minimumFractionDigits: 2 })} ${market.currency || ''}`.trim();
+      }
     },
-    searchRarity(card) {
+    cardTraderPriceValue(card) {
+      return card.cardtrader && Number.isFinite(Number(card.cardtrader.cents))
+        ? Number(card.cardtrader.cents)
+        : null;
+    },
+    searchRarityLabel(card) {
       const labels = {
         common: 'Comune', uncommon: 'Non comune', rare: 'Rara',
         mythic: 'Mitica', special: 'Speciale', bonus: 'Bonus',

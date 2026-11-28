@@ -44,17 +44,93 @@
     </div>
 
     <form v-if="searchMode === 'results'" class="search-form" @submit.prevent="searchCards()">
-      <input v-model.trim="searchQuery" type="search" placeholder="Nome carta, es. Lightning Bolt"
-             aria-label="Nome della carta" autocomplete="off">
-      <button type="submit" :disabled="searchLoading || searchQuery.length < 2">
-        {{ searchLoading ? 'Cerco…' : 'Cerca' }}
-      </button>
+      <div class="search-main-row">
+        <input v-model.trim="searchQuery" type="search" placeholder="Nome carta, es. Lightning Bolt"
+               aria-label="Nome della carta" autocomplete="off">
+        <button type="submit" :disabled="searchLoading || !canSearchCards()">
+          {{ searchLoading ? 'Cerco…' : 'Cerca' }}
+        </button>
+      </div>
+      <div class="search-filters">
+        <label>
+          <span>Espansione</span>
+          <select v-model="searchSet">
+            <option value="">Tutte le espansioni</option>
+            <option v-for="set in cardSets" :key="set.code" :value="set.code">
+              {{ set.name }} ({{ set.code.toUpperCase() }})
+            </option>
+          </select>
+        </label>
+        <label>
+          <span>Stile stampa</span>
+          <select v-model="searchTreatment">
+            <option value="">Tutti gli stili</option>
+            <option value="borderless">Borderless</option>
+            <option value="fullart">Full art</option>
+            <option value="showcase">Showcase</option>
+            <option value="extendedart">Extended art</option>
+          </select>
+        </label>
+        <label>
+          <span>Rarità</span>
+          <select v-model="searchRarity">
+            <option value="">Tutte le rarità</option>
+            <option value="common">Comune</option>
+            <option value="uncommon">Non comune</option>
+            <option value="rare">Rara</option>
+            <option value="mythic">Mitica</option>
+          </select>
+        </label>
+        <label>
+          <span>Colore</span>
+          <select v-model="searchColor">
+            <option value="">Tutti i colori</option>
+            <option value="w">Bianco</option>
+            <option value="u">Blu</option>
+            <option value="b">Nero</option>
+            <option value="r">Rosso</option>
+            <option value="g">Verde</option>
+            <option value="c">Incolore</option>
+          </select>
+        </label>
+        <label>
+          <span>Lingua offerta CT</span>
+          <select v-model="searchLanguage">
+            <option value="">Tutte le lingue</option>
+            <option value="it">Italiano</option>
+            <option value="en">Inglese</option>
+            <option value="fr">Francese</option>
+            <option value="de">Tedesco</option>
+            <option value="es">Spagnolo</option>
+            <option value="jp">Giapponese</option>
+          </select>
+        </label>
+        <label>
+          <span>Finitura offerta CT</span>
+          <select v-model="searchFoil">
+            <option value="">Qualsiasi finitura</option>
+            <option value="nonfoil">Non foil</option>
+            <option value="foil">Foil</option>
+          </select>
+        </label>
+        <label>
+          <span>Ordina risultati</span>
+          <select v-model="searchSort">
+            <option value="released">Data di uscita</option>
+            <option value="name">Nome carta</option>
+            <option value="price">Prezzo CardTrader</option>
+          </select>
+        </label>
+        <button type="button" class="sec clear-filters" @click="clearSearchFilters">Pulisci filtri</button>
+      </div>
     </form>
     <p v-if="searchError" class="err">{{ searchError }}</p>
+    <p v-if="searchPriceError" class="search-price-warning">{{ searchPriceError }}</p>
 
     <div v-if="searchMode === 'results' && searchResults.length" class="search-summary">
       {{ searchTotal ? searchTotal + ' risultati' : searchResults.length + ' risultati' }}
-      <span>· prezzo indicativo da Scryfall</span>
+      <span>· prezzi e offerte reali da CardTrader</span>
+      <span v-if="cardTraderLoading">· aggiorno i prezzi… ({{ cardTraderLoaded }})</span>
     </div>
     <div v-if="searchMode === 'wishlist'" class="search-summary">
       {{ wishlist.length }} {{ wishlist.length === 1 ? 'carta salvata' : 'carte salvate' }}
@@ -82,7 +158,13 @@
             <strong class="card-price">{{ searchPrice(card) }}</strong>
           </div>
           <p>{{ card.set_name }} · #{{ card.collector_number }}</p>
-          <p class="card-meta">{{ card.type_line }} · {{ searchRarity(card) }}</p>
+          <p class="card-meta">{{ card.type_line }} · {{ searchRarityLabel(card) }}</p>
+          <p v-if="card.cardtrader" class="market-detail">
+            CardTrader · {{ card.cardtrader.condition || 'condizione non specificata' }}
+            <template v-if="card.cardtrader.foil"> · Foil</template>
+            <template v-if="card.cardtrader.seller"> · {{ card.cardtrader.seller }}</template>
+            · {{ card.cardtrader.quantity }} disponibili
+          </p>
           <div class="search-card-actions">
             <button :class="{sec: isSavedCard(card)}" @click="toggleSavedCard(card)">
               {{ isSavedCard(card) ? '✓ Salvata' : '+ Salva' }}
