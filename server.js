@@ -1,7 +1,8 @@
 // Server Node per l'interfaccia, il proxy CardTrader e le notifiche push.
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
 const webpush = require('web-push');
 const { neon } = require('@neondatabase/serverless');
 
@@ -11,14 +12,26 @@ const PUSH_POLL_INTERVAL = 60_000;
 const CARDTRADER_CACHE_TTL = 30 * 60_000;
 const cardTraderCache = new Map();
 let marketplaceThrottle = Promise.resolve();
+function stripTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end -= 1;
+  return value.slice(0, end);
+}
 function loadToken() {
   if (process.env.CARDTRADER_TOKEN) return process.env.CARDTRADER_TOKEN.trim();
   const tokenFile = path.join(__dirname, 'token.txt');
   if (fs.existsSync(tokenFile)) return fs.readFileSync(tokenFile, 'utf8').trim();
   const envFile = path.join(__dirname, '.env');
-  if (fs.existsSync(envFile)) {
-    const m = fs.readFileSync(envFile, 'utf8').match(/^\s*(?:CARDTRADER_TOKEN|TOKEN)\s*=\s*["']?([^"'\r\n]+)/m);
-    if (m) return m[1].trim();
+  if (fs.existsSync(envFile)) return readEnvValue(fs.readFileSync(envFile, 'utf8'), ['CARDTRADER_TOKEN', 'TOKEN']);
+  return null;
+}
+function readEnvValue(contents, names) {
+  for (const line of contents.split(/\r?\n/)) {
+    const equals = line.indexOf('=');
+    if (equals < 0) continue;
+    const key = line.slice(0, equals).trim();
+    if (!names.includes(key)) continue;
+    return line.slice(equals + 1).trim().replace(/^['"]/, '').replace(/['"]$/, '');
   }
   return null;
 }
@@ -26,9 +39,7 @@ function loadSetting(name) {
   if (process.env[name]) return process.env[name].trim();
   const envFile = path.join(__dirname, '.env');
   if (!fs.existsSync(envFile)) return null;
-  const pattern = new RegExp(`^\\s*${name}\\s*=\\s*["']?([^"'\\r\\n]+)`, 'm');
-  const match = fs.readFileSync(envFile, 'utf8').match(pattern);
-  return match ? match[1].trim() : null;
+  return readEnvValue(fs.readFileSync(envFile, 'utf8'), [name]);
 }
 const TOKEN = loadToken();
 const isMain = require.main === module;
@@ -42,7 +53,7 @@ const VAPID_PRIVATE_KEY = loadSetting('VAPID_PRIVATE_KEY');
 const VAPID_SUBJECT = loadSetting('VAPID_SUBJECT') || 'mailto:admin@example.com';
 const PUSH_ENABLED = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
 // Origine del sito su GitHub Pages (es. https://utente.github.io), abilitata via CORS.
-const ALLOWED_ORIGIN = (loadSetting('ALLOWED_ORIGIN') || '').replace(/\/+$/, '') || null;
+const ALLOWED_ORIGIN = stripTrailingSlashes(loadSetting('ALLOWED_ORIGIN') || '') || null;
 
 if (PUSH_ENABLED) {
   webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
@@ -143,8 +154,10 @@ function readJson(req) {
 }
 
 function itemStatus(item) {
-  return item.cancelled_at ? 'cancelled' : item.return_to_seller ? 'returned'
-    : item.arrived_at ? 'arrived' : item.presale ? 'presale' : 'incoming';
+  if (item.cancelled_at) return 'cancelled';
+  if (item.return_to_seller) return 'returned';
+  if (item.arrived_at) return 'arrived';
+  return item.presale ? 'presale' : 'incoming';
 }
 
 const STATUS_LABELS = {
@@ -186,6 +199,51 @@ async function throttledMarketplace(path) {
   return cachedCardTrader(path);
 }
 
+function cheapestAvailableProduct(marketplace, blueprintId) {
+  const products = marketplace[String(blueprintId)] || [];
+  const available = (Array.isArray(products) ? products : [])
+    .filter(product => product.quantity > 0 && product.price && Number.isFinite(Number(product.price.cents)));
+  if (!available.length) return null;
+  return available.reduce((best, product) =>
+    Number(product.price.cents) < Number(best.price.cents) ? product : best, available[0]);
+}
+
+async function collectExpansionPrices(setCode, wantedIds, expansionByCode, language, foil, prices, issues) {
+  const expansion = expansionByCode.get(setCode);
+  if (!expansion) {
+    issues.push(`Espansione non trovata su CardTrader: ${setCode.toUpperCase()}`);
+    return;
+  }
+  const marketParams = new URLSearchParams({ expansion_id: String(expansion.id) });
+  if (language) marketParams.set('language', language);
+  if (foil === true || foil === false) marketParams.set('foil', String(foil));
+  try {
+    const [blueprints, marketplace] = await Promise.all([
+      cachedCardTrader(`/blueprints/export?expansion_id=${encodeURIComponent(expansion.id)}`, 6 * 60 * 60_000),
+      throttledMarketplace(`/marketplace/products?${marketParams}`),
+    ]);
+    const matching = (Array.isArray(blueprints) ? blueprints : [])
+      .filter(blueprint => blueprint.scryfall_id && wantedIds.has(blueprint.scryfall_id));
+    for (const blueprint of matching) {
+      const cheapest = cheapestAvailableProduct(marketplace, blueprint.id);
+      if (!cheapest) continue;
+      prices[blueprint.scryfall_id] = {
+        blueprint_id: blueprint.id,
+        product_id: cheapest.id,
+        cents: Number(cheapest.price.cents),
+        currency: cheapest.price.currency || 'EUR',
+        quantity: Number(cheapest.quantity) || 0,
+        seller: cheapest.user && cheapest.user.username ? cheapest.user.username : '',
+        condition: cheapest.properties_hash && cheapest.properties_hash.condition
+          ? cheapest.properties_hash.condition : '',
+        foil: Boolean(cheapest.properties_hash && cheapest.properties_hash.mtg_foil),
+      };
+    }
+  } catch (error) {
+    issues.push(`${expansion.name || setCode}: ${error.message}`);
+  }
+}
+
 async function cardTraderPrices(cards, language, foil) {
   const wantedBySet = new Map();
   for (const card of cards) {
@@ -204,52 +262,45 @@ async function cardTraderPrices(cards, language, foil) {
   const prices = {};
   const issues = [];
 
-  await Promise.all([...wantedBySet].map(async ([setCode, wantedIds]) => {
-    const expansion = expansionByCode.get(setCode);
-    if (!expansion) {
-      issues.push(`Espansione non trovata su CardTrader: ${setCode.toUpperCase()}`);
-      return;
-    }
-    const blueprintPath = `/blueprints/export?expansion_id=${encodeURIComponent(expansion.id)}`;
-    const marketParams = new URLSearchParams({ expansion_id: String(expansion.id) });
-    if (language) marketParams.set('language', language);
-    if (foil === true || foil === false) marketParams.set('foil', String(foil));
-    const marketPath = `/marketplace/products?${marketParams}`;
-
-    try {
-      const [blueprints, marketplace] = await Promise.all([
-        cachedCardTrader(blueprintPath, 6 * 60 * 60_000),
-        throttledMarketplace(marketPath),
-      ]);
-      const blueprintByScryfall = new Map((Array.isArray(blueprints) ? blueprints : [])
-        .filter(blueprint => blueprint.scryfall_id && wantedIds.has(blueprint.scryfall_id))
-        .map(blueprint => [blueprint.scryfall_id, blueprint]));
-
-      for (const [scryfallId, blueprint] of blueprintByScryfall) {
-        const products = marketplace[String(blueprint.id)] || [];
-        const available = (Array.isArray(products) ? products : [])
-          .filter(product => product.quantity > 0 && product.price && Number.isFinite(Number(product.price.cents)));
-        if (!available.length) continue;
-        const cheapest = available.reduce((best, product) =>
-          Number(product.price.cents) < Number(best.price.cents) ? product : best);
-        prices[scryfallId] = {
-          blueprint_id: blueprint.id,
-          product_id: cheapest.id,
-          cents: Number(cheapest.price.cents),
-          currency: cheapest.price.currency || 'EUR',
-          quantity: Number(cheapest.quantity) || 0,
-          seller: cheapest.user && cheapest.user.username ? cheapest.user.username : '',
-          condition: cheapest.properties_hash && cheapest.properties_hash.condition
-            ? cheapest.properties_hash.condition : '',
-          foil: Boolean(cheapest.properties_hash && cheapest.properties_hash.mtg_foil),
-        };
-      }
-    } catch (error) {
-      issues.push(`${expansion.name || setCode}: ${error.message}`);
-    }
-  }));
+  await Promise.all([...wantedBySet].map(([setCode, wantedIds]) =>
+    collectExpansionPrices(setCode, wantedIds, expansionByCode, language, foil, prices, issues)));
 
   return { prices, issues };
+}
+
+function cardStatuses(items) {
+  return Object.fromEntries(items
+    .filter(item => item.id != null)
+    .map(item => [String(item.id), {
+      status: itemStatus(item),
+      name: item.name || item.blueprint_name || `Articolo ${item.id}`,
+    }]));
+}
+
+async function sendPush(subscription, notification, ttl, expiredEndpoints, errorLabel) {
+  try {
+    await webpush.sendNotification(subscription, notification, { TTL: ttl });
+  } catch (error) {
+    if (error.statusCode === 404 || error.statusCode === 410) {
+      expiredEndpoints.add(subscription.endpoint);
+      return;
+    }
+    console.error(`${errorLabel} (HTTP ${error.statusCode || 'sconosciuto'}):`, error.message);
+  }
+}
+
+async function sendPushToAll(notification, ttl, expiredEndpoints, errorLabel) {
+  await Promise.all(pushData.subscriptions.map(subscription =>
+    sendPush(subscription, notification, ttl, expiredEndpoints, errorLabel)));
+}
+
+function statusNotification(id, item, previous) {
+  return JSON.stringify({
+    title: 'Stato ordine aggiornato',
+    body: `${item.name}: ${STATUS_LABELS[previous.status] || previous.status} → ${STATUS_LABELS[item.status] || item.status}`,
+    url: '/',
+    tag: `cardtrader-item-${id}`,
+  });
 }
 
 async function pollStatusChanges() {
@@ -267,14 +318,7 @@ async function pollStatusChanges() {
     const items = Array.isArray(result) ? result : (result.array || result.ct0_box_items || result.items);
     if (!Array.isArray(items)) throw new Error('Formato della risposta ct0_box_items non riconosciuto.');
 
-    const current = {};
-    for (const item of items) {
-      if (item.id == null) continue;
-      current[String(item.id)] = {
-        status: itemStatus(item),
-        name: item.name || item.blueprint_name || `Articolo ${item.id}`,
-      };
-    }
+    const current = cardStatuses(items);
 
     if (pushData.statuses === null) {
       pushData.statuses = current;
@@ -286,28 +330,11 @@ async function pollStatusChanges() {
       pushData.statuses[id] && pushData.statuses[id].status !== item.status);
     const newItems = Object.keys(current).some(id => !pushData.statuses[id]);
     const expiredEndpoints = new Set();
-    const subscriptions = [...pushData.subscriptions];
-
-    for (const [id, item] of changes) {
-      const previous = pushData.statuses[id];
-      const notification = JSON.stringify({
-        title: 'Stato ordine aggiornato',
-        body: `${item.name}: ${STATUS_LABELS[previous.status] || previous.status} → ${STATUS_LABELS[item.status] || item.status}`,
-        url: '/',
-        tag: `cardtrader-item-${id}`,
-      });
-      for (const subscription of subscriptions) {
-        try {
-          await webpush.sendNotification(subscription, notification, { TTL: 3600 });
-        } catch (error) {
-          if (error.statusCode === 404 || error.statusCode === 410) {
-            expiredEndpoints.add(subscription.endpoint);
-          } else {
-            console.error(`Invio notifica push non riuscito (HTTP ${error.statusCode || 'sconosciuto'}):`, error.message);
-          }
-        }
-      }
-    }
+    await Promise.all(changes.map(([id, item]) => sendPushToAll(
+      statusNotification(id, item, pushData.statuses[id]),
+      3600,
+      expiredEndpoints,
+      'Invio notifica push non riuscito')));
 
     if (expiredEndpoints.size) {
       pushData.subscriptions = pushData.subscriptions.filter(s => !expiredEndpoints.has(s.endpoint));
@@ -336,142 +363,147 @@ async function sendHourlyTest() {
     tag: 'cardtrader-test',
   });
   const expired = new Set();
-  for (const subscription of pushData.subscriptions) {
-    try {
-      await webpush.sendNotification(subscription, notification, { TTL: 600 });
-    } catch (error) {
-      if (error.statusCode === 404 || error.statusCode === 410) expired.add(subscription.endpoint);
-      else console.error(`Notifica di prova non riuscita (HTTP ${error.statusCode || 'sconosciuto'}):`, error.message);
-    }
-  }
+  await sendPushToAll(notification, 600, expired, 'Notifica di prova non riuscita');
   pushData.subscriptions = pushData.subscriptions.filter(s => !expired.has(s.endpoint));
   pushData.lastTest = now;
   await savePushData();
 }
 
-async function handler(req, res) {
-  const requestUrl = new URL(req.url, 'http://localhost');
-  if (!TOKEN) return sendJson(res, 500, { error: 'Token CardTrader non configurato sul server.' });
-  if (requestUrl.pathname.startsWith('/api/') && ALLOWED_ORIGIN && req.headers.origin === ALLOWED_ORIGIN) {
-    res.setHeader('Access-Control-Allow-Origin', ALLOWED_ORIGIN);
-    res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      return res.end();
-    }
+function applyCors(req, res, pathname) {
+  if (!pathname.startsWith('/api/') || !ALLOWED_ORIGIN || req.headers.origin !== ALLOWED_ORIGIN) return false;
+  res.setHeader('Access-Control-Allow-Origin', ALLOWED_ORIGIN);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method !== 'OPTIONS') return false;
+  res.writeHead(204);
+  res.end();
+  return true;
+}
+
+function validSubscription(subscription) {
+  return subscription && typeof subscription === 'object' && !Array.isArray(subscription) &&
+    typeof subscription.endpoint === 'string' && subscription.keys?.p256dh && subscription.keys?.auth;
+}
+
+function validPushEndpoint(value) {
+  let endpoint;
+  try {
+    endpoint = new URL(value);
+  } catch {
+    return false;
   }
-  if (requestUrl.pathname.startsWith('/api/push/')) {
-    if (requestUrl.pathname === '/api/push/config' && req.method === 'GET') {
-      return sendJson(res, 200, { enabled: PUSH_ENABLED, publicKey: PUSH_ENABLED ? VAPID_PUBLIC_KEY : null });
-    }
-    if (requestUrl.pathname === '/api/push/check' && req.method === 'GET') {
-      const crypto = require('crypto');
-      const given = Buffer.from(req.headers.authorization || '');
-      const expected = Buffer.from(`Bearer ${CRON_SECRET}`);
-      if (!CRON_SECRET || given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
-        return sendJson(res, 401, { error: 'Non autorizzato.' });
-      }
-      await pollStatusChanges();
-      try {
-        await sendHourlyTest();
-      } catch (error) {
-        console.error('Notifica di prova non riuscita:', error.message);
-      }
-      return sendJson(res, 200, { ok: true });
-    }
-    if (requestUrl.pathname === '/api/push/subscribe' && req.method === 'POST') {
-      if (!PUSH_ENABLED) return sendJson(res, 503, { error: 'Le notifiche push non sono configurate sul server.' });
-      if (!isSameOrigin(req)) {
-        req.resume();
-        return sendJson(res, 403, { error: 'Richiesta non autorizzata.' });
-      }
-      try {
-        const subscription = await readJson(req);
-        if (!subscription || typeof subscription !== 'object' || Array.isArray(subscription) ||
-            typeof subscription.endpoint !== 'string' || !subscription.keys?.p256dh || !subscription.keys?.auth) {
-          return sendJson(res, 400, { error: 'Sottoscrizione push non valida.' });
-        }
-        let endpoint;
-        try {
-          endpoint = new URL(subscription.endpoint);
-        } catch {
-          return sendJson(res, 400, { error: 'Endpoint push non valido.' });
-        }
-        const allowedHost = endpoint.hostname === 'fcm.googleapis.com' ||
-          endpoint.hostname.endsWith('.push.services.mozilla.com') ||
-          endpoint.hostname.endsWith('.notify.windows.com') ||
-          endpoint.hostname.endsWith('.push.apple.com');
-        if (endpoint.protocol !== 'https:' || endpoint.port || !allowedHost) {
-          return sendJson(res, 400, { error: 'Provider notifiche non supportato.' });
-        }
-        pushData = await loadPushData();
-        pushData.subscriptions = pushData.subscriptions.filter(s => s.endpoint !== subscription.endpoint);
-        pushData.subscriptions.push(subscription);
-        await savePushData();
-        if (pushData.statuses === null) await pollStatusChanges();
-        return sendJson(res, 201, { ok: true });
-      } catch (error) {
-        console.error('Salvataggio sottoscrizione push non riuscito:', error.message);
-        return sendJson(res, error.status || 500, { error: error.status ? error.message : 'Impossibile salvare la sottoscrizione.' });
-      }
-    }
-    if (requestUrl.pathname === '/api/push/unsubscribe' && req.method === 'POST') {
-      if (!isSameOrigin(req)) {
-        req.resume();
-        return sendJson(res, 403, { error: 'Richiesta non autorizzata.' });
-      }
-      try {
-        const { endpoint } = await readJson(req);
-        if (typeof endpoint !== 'string') return sendJson(res, 400, { error: 'Endpoint non valido.' });
-        pushData = await loadPushData();
-        pushData.subscriptions = pushData.subscriptions.filter(s => s.endpoint !== endpoint);
-        await savePushData();
-        return sendJson(res, 200, { ok: true });
-      } catch (error) {
-        console.error('Rimozione sottoscrizione push non riuscita:', error.message);
-        return sendJson(res, error.status || 500, { error: error.status ? error.message : 'Impossibile rimuovere la sottoscrizione.' });
-      }
-    }
-    return sendJson(res, 404, { error: 'Endpoint push non trovato.' });
+  const allowedHost = endpoint.hostname === 'fcm.googleapis.com' ||
+    endpoint.hostname.endsWith('.push.services.mozilla.com') ||
+    endpoint.hostname.endsWith('.notify.windows.com') ||
+    endpoint.hostname.endsWith('.push.apple.com');
+  return endpoint.protocol === 'https:' && !endpoint.port && allowedHost;
+}
+
+function rejectUntrusted(req, res) {
+  if (isSameOrigin(req)) return false;
+  req.resume();
+  sendJson(res, 403, { error: 'Richiesta non autorizzata.' });
+  return true;
+}
+
+async function handlePushCheck(req, res) {
+  const given = Buffer.from(req.headers.authorization || '');
+  const expected = Buffer.from(`Bearer ${CRON_SECRET}`);
+  if (!CRON_SECRET || given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+    return sendJson(res, 401, { error: 'Non autorizzato.' });
   }
-  if (requestUrl.pathname === '/api/cardtrader/prices' && req.method === 'POST') {
-    if (!isSameOrigin(req)) {
-      req.resume();
-      return sendJson(res, 403, { error: 'Richiesta non autorizzata.' });
-    }
-    try {
-      const body = await readJson(req);
-      if (!Array.isArray(body.cards) || body.cards.length === 0 || body.cards.length > 30) {
-        return sendJson(res, 400, { error: 'Sono richieste da 1 a 30 stampe.' });
-      }
-      if (body.cards.some(card => !card || typeof card !== 'object')) {
-        return sendJson(res, 400, { error: 'Una o più stampe non hanno un formato valido.' });
-      }
-      const language = /^[a-z]{2}$/i.test(body.language || '') ? body.language.toLowerCase() : '';
-      const foil = body.foil === true || body.foil === false ? body.foil : null;
-      return sendJson(res, 200, await cardTraderPrices(body.cards, language, foil));
-    } catch (error) {
-      console.error('Recupero prezzi CardTrader non riuscito:', error.message);
-      return sendJson(res, error.status || 502, {
-        error: error.status ? error.message : 'Impossibile recuperare i prezzi da CardTrader.',
-      });
-    }
+  await pollStatusChanges();
+  try {
+    await sendHourlyTest();
+  } catch (error) {
+    console.error('Notifica di prova non riuscita:', error.message);
   }
-  if (requestUrl.pathname.startsWith('/api/')) {
-    try {
-      const r = await fetch(BASE + req.url.slice(4), {
-        headers: { Authorization: "Bearer " + TOKEN },
-      });
-      res.writeHead(r.status, { 'Content-Type': 'application/json' });
-      res.end(await r.text());
-    } catch (e) {
-      res.writeHead(502, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
-    }
-    return;
+  return sendJson(res, 200, { ok: true });
+}
+
+async function handlePushSubscribe(req, res) {
+  if (!PUSH_ENABLED) return sendJson(res, 503, { error: 'Le notifiche push non sono configurate sul server.' });
+  if (rejectUntrusted(req, res)) return;
+  try {
+    const subscription = await readJson(req);
+    if (!validSubscription(subscription)) return sendJson(res, 400, { error: 'Sottoscrizione push non valida.' });
+    if (!validPushEndpoint(subscription.endpoint)) return sendJson(res, 400, { error: 'Provider notifiche non supportato.' });
+    pushData = await loadPushData();
+    pushData.subscriptions = pushData.subscriptions.filter(item => item.endpoint !== subscription.endpoint);
+    pushData.subscriptions.push(subscription);
+    await savePushData();
+    if (pushData.statuses === null) await pollStatusChanges();
+    return sendJson(res, 201, { ok: true });
+  } catch (error) {
+    console.error('Salvataggio sottoscrizione push non riuscito:', error.message);
+    return sendJson(res, error.status || 500, {
+      error: error.status ? error.message : 'Impossibile salvare la sottoscrizione.',
+    });
   }
+}
+
+async function handlePushUnsubscribe(req, res) {
+  if (rejectUntrusted(req, res)) return;
+  try {
+    const { endpoint } = await readJson(req);
+    if (typeof endpoint !== 'string') return sendJson(res, 400, { error: 'Endpoint non valido.' });
+    pushData = await loadPushData();
+    pushData.subscriptions = pushData.subscriptions.filter(item => item.endpoint !== endpoint);
+    await savePushData();
+    return sendJson(res, 200, { ok: true });
+  } catch (error) {
+    console.error('Rimozione sottoscrizione push non riuscita:', error.message);
+    return sendJson(res, error.status || 500, {
+      error: error.status ? error.message : 'Impossibile rimuovere la sottoscrizione.',
+    });
+  }
+}
+
+async function handlePush(req, res, pathname) {
+  if (pathname === '/api/push/config' && req.method === 'GET') {
+    return sendJson(res, 200, { enabled: PUSH_ENABLED, publicKey: PUSH_ENABLED ? VAPID_PUBLIC_KEY : null });
+  }
+  if (pathname === '/api/push/check' && req.method === 'GET') return handlePushCheck(req, res);
+  if (pathname === '/api/push/subscribe' && req.method === 'POST') return handlePushSubscribe(req, res);
+  if (pathname === '/api/push/unsubscribe' && req.method === 'POST') return handlePushUnsubscribe(req, res);
+  return sendJson(res, 404, { error: 'Endpoint push non trovato.' });
+}
+
+async function handleCardTraderPriceRequest(req, res) {
+  if (rejectUntrusted(req, res)) return;
+  try {
+    const body = await readJson(req);
+    if (!Array.isArray(body.cards) || body.cards.length === 0 || body.cards.length > 30) {
+      return sendJson(res, 400, { error: 'Sono richieste da 1 a 30 stampe.' });
+    }
+    if (body.cards.some(card => !card || typeof card !== 'object')) {
+      return sendJson(res, 400, { error: 'Una o più stampe non hanno un formato valido.' });
+    }
+    const language = /^[a-z]{2}$/i.test(body.language || '') ? body.language.toLowerCase() : '';
+    const foil = body.foil === true || body.foil === false ? body.foil : null;
+    return sendJson(res, 200, await cardTraderPrices(body.cards, language, foil));
+  } catch (error) {
+    console.error('Recupero prezzi CardTrader non riuscito:', error.message);
+    return sendJson(res, error.status || 502, {
+      error: error.status ? error.message : 'Impossibile recuperare i prezzi da CardTrader.',
+    });
+  }
+}
+
+async function proxyCardTrader(req, res) {
+  try {
+    const response = await fetch(BASE + req.url.slice(4), {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    res.writeHead(response.status, { 'Content-Type': 'application/json' });
+    res.end(await response.text());
+  } catch (error) {
+    sendJson(res, 502, { error: error.message });
+  }
+}
+
+function serveStatic(pathname, res) {
   const types = {
     '.html': 'text/html; charset=utf-8',
     '.css': 'text/css; charset=utf-8',
@@ -480,7 +512,7 @@ async function handler(req, res) {
     '.svg': 'image/svg+xml',
     '.webmanifest': 'application/manifest+json; charset=utf-8',
   };
-  const name = requestUrl.pathname === '/' ? 'index.html' : path.basename(requestUrl.pathname);
+  const name = pathname === '/' ? 'index.html' : path.basename(pathname);
   const ext = path.extname(name);
   const file = path.join(__dirname, name);
   if (!types[ext] || !fs.existsSync(file) || name === 'server.js') {
@@ -490,6 +522,18 @@ async function handler(req, res) {
   if (name === 'service-worker.js' || name === 'manifest.webmanifest') headers['Cache-Control'] = 'no-cache';
   res.writeHead(200, headers);
   fs.createReadStream(file).pipe(res);
+}
+
+async function handler(req, res) {
+  const requestUrl = new URL(req.url, 'http://localhost');
+  if (!TOKEN) return sendJson(res, 500, { error: 'Token CardTrader non configurato sul server.' });
+  if (applyCors(req, res, requestUrl.pathname)) return;
+  if (requestUrl.pathname.startsWith('/api/push/')) return handlePush(req, res, requestUrl.pathname);
+  if (requestUrl.pathname === '/api/cardtrader/prices' && req.method === 'POST') {
+    return handleCardTraderPriceRequest(req, res);
+  }
+  if (requestUrl.pathname.startsWith('/api/')) return proxyCardTrader(req, res);
+  return serveStatic(requestUrl.pathname, res);
 }
 
 module.exports = handler;

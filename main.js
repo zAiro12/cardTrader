@@ -1,11 +1,17 @@
-const API_BASE = ((window.APP_CONFIG && window.APP_CONFIG.apiBase) || '').replace(/\/+$/, '');
+function stripTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end -= 1;
+  return value.slice(0, end);
+}
+
+const API_BASE = stripTrailingSlashes((window.APP_CONFIG && window.APP_CONFIG.apiBase) || '');
 const BUILD_VERSION = (window.APP_CONFIG && window.APP_CONFIG.buildVersion) || '';
 
 const VIEW_KEY = 'cardtrader-view';
 const CARD_CACHE_KEY = 'cardtrader-scryfall-v3';
 const WISHLIST_KEY = 'cardtrader-wishlist-v1';
 const SEARCH_STATE_KEY = 'cardtrader-search-v1';
-const RARITY_ORDER = ['C', 'U', 'R', 'M', 'L'];
+const RARITY_ORDER = new Set(['C', 'U', 'R', 'M', 'L']);
 const OTHER_RARITY = 'Altro';
 const VIEW_FIELDS = [
   'filter', 'q', 'sort', 'dir', 'groupBy', 'collapsed',
@@ -117,7 +123,9 @@ Vue.createApp({
         return cards.slice().sort((a, b) => {
           const aPrice = this.cardTraderPriceValue(a);
           const bPrice = this.cardTraderPriceValue(b);
-          if (aPrice === null || bPrice === null) return aPrice === bPrice ? 0 : aPrice === null ? 1 : -1;
+          if (aPrice === null && bPrice === null) return 0;
+          if (aPrice === null) return 1;
+          if (bPrice === null) return -1;
           return aPrice - bPrice;
         });
       }
@@ -135,10 +143,7 @@ Vue.createApp({
       if (!this.groupBy) return [mk('all', '', this.shown)];
       const m = new Map();
       this.shown.forEach(b => {
-        const k = this.groupBy === 'status' ? this.st(b).key
-          : this.groupBy === 'rarity' ? this.rarityKey(b)
-          : this.groupBy === 'color' ? this.colorGroup(b)
-          : ((b.seller && b.seller.username) || 'Sconosciuto');
+        const k = this.groupKey(b);
         if (!m.has(k)) m.set(k, []);
         m.get(k).push(b);
       });
@@ -150,13 +155,14 @@ Vue.createApp({
       }
       if (this.groupBy === 'color') {
         const order = [...this.COLORS.map(c => c.key), 'multicolor', 'other'];
-        const label = k => k === 'multicolor' ? 'Multicolore' : k === 'other' ? 'Altro' : this.colorLabel(k);
+        const label = k => this.groupLabel(k);
         return order.filter(k => m.has(k)).map(k => mk(k, label(k), m.get(k)));
       }
       return [...m].sort((a, b) => b[1].length - a[1].length).map(([k, v]) => mk(k, k, v));
     },
     sellers() {
-      return [...new Set(this.box.map(b => b.seller && b.seller.username).filter(Boolean))].sort();
+      return [...new Set(this.box.map(b => b.seller && b.seller.username).filter(Boolean))]
+        .sort((a, b) => a.localeCompare(b, 'it'));
     },
     rarities() {
       const present = new Set(this.box.map(b => this.rarityKey(b)));
@@ -185,11 +191,14 @@ Vue.createApp({
     exportOutput() {
       const e = this.exp;
       if (e.format === 'csv') {
-        const esc = v => `"${String(v).replace(/"/g, '""')}"`;
+        const esc = v => `"${String(v).replaceAll('"', '""')}"`;
         return [e.withExp ? 'quantity,name,expansion' : 'quantity,name',
           ...this.exportRows.map(r => [r.qty, esc(r.name), ...(e.withExp ? [esc(r.exp)] : [])].join(','))].join('\n');
       }
-      return this.exportRows.map(r => `${r.qty} ${r.name}${e.withExp && r.exp ? ` (${r.exp})` : ''}`).join('\n');
+      return this.exportRows.map(r => {
+        const expansion = e.withExp && r.exp ? ` (${r.exp})` : '';
+        return `${r.qty} ${r.name}${expansion}`;
+      }).join('\n');
     },
     shown() {
       const q = this.q.toLowerCase();
@@ -199,26 +208,41 @@ Vue.createApp({
         (!this.colorFilter || this.cardColors(b).includes(this.colorFilter)) &&
         (!q || [b.name, this.expName(b), this.rarityName(b), b.seller && b.seller.username]
           .join(' ').toLowerCase().includes(q)));
-      const s = this.sort, dir = this.dir;
-      const t = x => (x ? new Date(x).getTime() : null);
-      const order = k => this.STATUSES.findIndex(x => x.key === k);
-      const val = b =>
-        s === 'name' ? (b.name || '').toLowerCase() :
-        s === 'seller' ? ((b.seller && b.seller.username) || '').toLowerCase() :
-        s === 'exp' ? this.expName(b).toLowerCase() :
-        s === 'price' ? ((b.buyer_price && b.buyer_price.cents) || 0) :
-        s === 'qty' ? this.qty(b) :
-        s === 'status' ? order(this.st(b).key) :
-        s === 'eta' ? t(b.estimated_arrived_at) :
-        s === 'arrived' ? t(b.arrived_at) : t(b.paid_at);
       return l.slice().sort((a, b) => {
-        const x = val(a), y = val(b);
-        if (x === null || y === null) return x === y ? 0 : x === null ? 1 : -1;
-        return (typeof x === 'string' ? x.localeCompare(y) : x - y) * dir;
+        const x = this.sortValue(a);
+        const y = this.sortValue(b);
+        if (x === null && y === null) return 0;
+        if (x === null) return 1;
+        if (y === null) return -1;
+        const result = typeof x === 'string' ? x.localeCompare(y, 'it') : x - y;
+        return result * this.dir;
       });
     }
   },
   methods: {
+    groupKey(item) {
+      if (this.groupBy === 'status') return this.st(item).key;
+      if (this.groupBy === 'rarity') return this.rarityKey(item);
+      if (this.groupBy === 'color') return this.colorGroup(item);
+      return (item.seller && item.seller.username) || 'Sconosciuto';
+    },
+    groupLabel(key) {
+      if (key === 'multicolor') return 'Multicolore';
+      if (key === 'other') return 'Altro';
+      return this.colorLabel(key);
+    },
+    sortValue(item) {
+      const toTimestamp = value => value ? new Date(value).getTime() : null;
+      if (this.sort === 'name') return (item.name || '').toLowerCase();
+      if (this.sort === 'seller') return ((item.seller && item.seller.username) || '').toLowerCase();
+      if (this.sort === 'exp') return this.expName(item).toLowerCase();
+      if (this.sort === 'price') return (item.buyer_price && item.buyer_price.cents) || 0;
+      if (this.sort === 'qty') return this.qty(item);
+      if (this.sort === 'status') return this.STATUSES.findIndex(status => status.key === this.st(item).key);
+      if (this.sort === 'eta') return toTimestamp(item.estimated_arrived_at);
+      if (this.sort === 'arrived') return toTimestamp(item.arrived_at);
+      return toTimestamp(item.paid_at);
+    },
     saveSearchState() {
       clearTimeout(searchSaveTimer);
       searchSaveTimer = setTimeout(() => this.saveSearchStateNow(), 200);
@@ -313,7 +337,7 @@ Vue.createApp({
         this.searchResults = more ? [...this.searchResults, ...cards] : cards;
         this.searchTotal = payload.total_cards || this.searchResults.length;
         this.searchNextPage = payload.has_more ? payload.next_page : '';
-        this.loadCardTraderPrices(cards, this.searchRequestId);
+        void this.loadCardTraderPrices(cards, this.searchRequestId);
       } catch (error) {
         this.searchError = `Ricerca non riuscita: ${error.message}`;
       } finally {
@@ -520,8 +544,8 @@ Vue.createApp({
     },
     decodeVapidKey(value) {
       const padding = '='.repeat((4 - value.length % 4) % 4);
-      const decoded = atob((value + padding).replace(/-/g, '+').replace(/_/g, '/'));
-      return Uint8Array.from(decoded, character => character.charCodeAt(0));
+      const decoded = atob((value + padding).replaceAll('-', '+').replaceAll('_', '/'));
+      return Uint8Array.from(decoded, character => character.codePointAt(0));
     },
     async installApp() {
       if (!this.installPrompt) return;
@@ -531,8 +555,11 @@ Vue.createApp({
       this.canInstall = false;
     },
     st(b) {
-      const k = b.cancelled_at ? 'cancelled' : b.return_to_seller ? 'returned' : b.arrived_at ? 'arrived'
-        : b.presale ? 'presale' : 'incoming';
+      let k = 'incoming';
+      if (b.cancelled_at) k = 'cancelled';
+      else if (b.return_to_seller) k = 'returned';
+      else if (b.arrived_at) k = 'arrived';
+      else if (b.presale) k = 'presale';
       return this.STATUSES.find(s => s.key === k);
     },
     late(b) { return !b.arrived_at && !b.cancelled_at && !b.return_to_seller && b.estimated_arrived_at && new Date(b.estimated_arrived_at) < new Date(); },
@@ -548,23 +575,21 @@ Vue.createApp({
       const cardType = [info.type, ...sources.map(source => source.type_line || source.card_type || source.mtg_type || source.type || '')]
         .join(' ').toLowerCase();
       if (/\bland\b/.test(cardType) || (b.properties && b.properties.mtg_card_colors === 'L')) return 'L';
-      for (const source of sources) {
-        const value = source.rarity || source.rarity_name || source.mtg_rarity;
-        if (value) {
-          const rarity = (value.name || value).toString().trim().toLowerCase();
-          if (/\bland\b/.test(rarity)) return 'L';
-          if (rarity === 'common') return 'C';
-          if (rarity === 'uncommon') return 'U';
-          if (rarity === 'rare') return 'R';
-          if (rarity === 'mythic' || rarity === 'mythic rare' || rarity === 'mythicrare') return 'M';
-          return (value.name || value).toString();
-        }
-      }
-      return '';
+      const value = sources
+        .map(source => source.rarity || source.rarity_name || source.mtg_rarity)
+        .find(Boolean);
+      return this.normalizeRarity(value);
+    },
+    normalizeRarity(value) {
+      if (!value) return '';
+      const text = (value.name || value).toString().trim();
+      if (/\bland\b/i.test(text)) return 'L';
+      const labels = { common: 'C', uncommon: 'U', rare: 'R', mythic: 'M', 'mythic rare': 'M', mythicrare: 'M' };
+      return labels[text.toLowerCase()] || text;
     },
     rarityKey(b) {
       const rarity = this.rarityName(b);
-      return RARITY_ORDER.includes(rarity) ? rarity : OTHER_RARITY;
+      return RARITY_ORDER.has(rarity) ? rarity : OTHER_RARITY;
     },
     rarityLabel(b) {
       return ({ C: 'Common', U: 'Uncommon', R: 'Rara', M: 'Mythic', L: 'Land' })[this.rarityName(b)] || this.rarityName(b);
@@ -576,26 +601,37 @@ Vue.createApp({
       this.cardInfoLoading = true;
       try {
         const info = { ...this.cardInfo };
-        for (let i = 0; i < ids.length; i += 75) {
-          const r = await fetch('https://api.scryfall.com/cards/collection', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-            body: JSON.stringify({ identifiers: ids.slice(i, i + 75).map(id => ({ id })) }),
-          });
-          if (!r.ok) throw new Error('Scryfall ' + r.status);
-          const j = await r.json();
-          (j.data || []).forEach(card => {
-            const face = (card.card_faces || [])[0] || {};
-            info[card.id] = { mana: card.mana_cost || face.mana_cost || '', type: card.type_line || face.type_line || '',
-              ci: (card.produced_mana || card.color_identity || []).join('') };
-          });
-          (j.not_found || []).forEach(card => { if (card.id) info[card.id] = { mana: '', type: '', ci: '' }; });
-          if (i + 75 < ids.length) await new Promise(resolve => setTimeout(resolve, 150));
-        }
+        await this.loadCardInfoBatch(ids, 0, info);
         this.cardInfo = info;
         try { localStorage.setItem(CARD_CACHE_KEY, JSON.stringify(info)); } catch (e) { /* storage non disponibile */ }
       } catch (e) { console.warn('Costo di mana non disponibile:', e); }
       this.cardInfoLoading = false;
+    },
+    async loadCardInfoBatch(ids, offset, info) {
+      if (offset >= ids.length) return;
+      const r = await fetch('https://api.scryfall.com/cards/collection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ identifiers: ids.slice(offset, offset + 75).map(id => ({ id })) }),
+      });
+      if (!r.ok) throw new Error('Scryfall ' + r.status);
+      const j = await r.json();
+      (j.data || []).forEach(card => {
+        const face = (card.card_faces || [])[0] || {};
+        info[card.id] = {
+          mana: card.mana_cost || face.mana_cost || '',
+          type: card.type_line || face.type_line || '',
+          ci: (card.produced_mana || card.color_identity || []).join(''),
+        };
+      });
+      (j.not_found || []).forEach(card => {
+        if (card.id) info[card.id] = { mana: '', type: '', ci: '' };
+      });
+      const nextOffset = offset + 75;
+      if (nextOffset < ids.length) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        await this.loadCardInfoBatch(ids, nextOffset, info);
+      }
     },
     // Posizione del simbolo nella tavola Mana.svg (celle da 105px, scala 0.2 → passo 21px)
     manaSprite(token) {
@@ -603,10 +639,7 @@ Vue.createApp({
       const colors = 'WUBRG';
       const hybrids = ['W/U', 'W/B', 'U/B', 'U/R', 'B/R', 'B/G', 'R/W', 'R/G', 'G/W', 'G/U'];
       if (/^\d+$/.test(token)) {
-        const n = Number(token);
-        if (n <= 9) return pos(n, 0);
-        if (n <= 19) return pos(n - 10, 1);
-        return n === 20 ? pos(0, 2) : null;
+        return this.numericManaSprite(token, pos);
       }
       if (token.length === 1 && 'XYZ'.includes(token)) return pos('XYZ'.indexOf(token) + 1, 2);
       if (token.length === 1 && colors.includes(token)) return pos(colors.indexOf(token) + 4, 2);
@@ -620,69 +653,48 @@ Vue.createApp({
       if (phyrexian) return pos(colors.indexOf(phyrexian[1]) + 5, 4);
       return null;
     },
+    numericManaSprite(token, pos) {
+      const number = Number(token);
+      if (number <= 9) return pos(number, 0);
+      if (number <= 19) return pos(number - 10, 1);
+      return number === 20 ? pos(0, 2) : null;
+    },
     manaSymbols(b) {
       const sources = [b.blueprint, b.card, b.properties, b].filter(value => value && typeof value === 'object');
-      let cost = (this.cardInfo[b.scryfall_id] || {}).mana || undefined;
-      for (const source of cost ? [] : sources) {
-        for (const key of ['mana_cost', 'mtg_mana_cost', 'manaCost', 'casting_cost', 'castingCost']) {
-          if (source[key] !== undefined && source[key] !== null && source[key] !== '') {
-            cost = source[key];
-            break;
-          }
-        }
-        if (cost !== undefined) break;
-      }
-      if (Array.isArray(cost)) cost = cost.map(value =>
-        value && typeof value === 'object' ? value.value || value.name || value.symbol || '' : value).join('');
-      else if (cost && typeof cost === 'object') cost = cost.value || cost.name || cost.symbol || '';
+      let cost = (this.cardInfo[b.scryfall_id] || {}).mana || this.findManaCost(sources);
       if (typeof cost !== 'string' && b.properties && b.properties.mtg_card_colors === 'L') {
         const produced = (this.cardInfo[b.scryfall_id] || {}).ci;
         if (produced) cost = produced.split('').map(c => `{${c}}`).join('');
       }
       if (typeof cost !== 'string') return [];
 
-      const tokens = cost.match(/\{([^}]+)\}|[0-9]+|[WUBRGCXYZTS]/gi) || [];
+      const tokens = cost.match(/\{[^{}]+\}|\d+|[WUBRGCXYZTS]/gi) || [];
       return tokens.map((raw, index) => {
-        const token = (raw[0] === '{' ? raw.slice(1, -1) : raw).toUpperCase();
+        const token = (raw.startsWith('{') ? raw.slice(1, -1) : raw).toUpperCase();
         return { key: `${index}-${token}`, label: token, position: this.manaSprite(token) };
       });
     },
+    findManaCost(sources) {
+      const keys = ['mana_cost', 'mtg_mana_cost', 'manaCost', 'casting_cost', 'castingCost'];
+      const value = sources
+        .flatMap(source => keys.map(key => source[key]))
+        .find(item => item !== undefined && item !== null && item !== '');
+      if (!Array.isArray(value)) {
+        if (value && typeof value === 'object') return value.value || value.name || value.symbol || '';
+        return value;
+      }
+      return value.map(item => {
+        if (item && typeof item === 'object') return item.value || item.name || item.symbol || '';
+        return item;
+      }).join('');
+    },
     cardColors(b) {
       const sources = [b, b.blueprint, b.card, b.properties].filter(value => value && typeof value === 'object');
-      let raw;
-      // Per le terre CardTrader indica solo "L": il colore è il mana prodotto secondo Scryfall
-      if (b.properties && b.properties.mtg_card_colors === 'L') {
-        const info = this.cardInfo[b.scryfall_id];
-        if (!info || info.ci === undefined) return [];
-        raw = info.ci || 'C';
-      }
-      for (const source of raw !== undefined ? [] : sources) {
-        for (const key of ['colors', 'mana_colors', 'mtg_colors', 'color_identity', 'color', 'mana_color', 'mtg_color']) {
-          if (source[key] !== undefined && source[key] !== null) {
-            raw = source[key];
-            break;
-          }
-        }
-        if (raw !== undefined) break;
-      }
+      const raw = this.rawCardColors(b, sources);
       if (raw === undefined) return [];
 
       const values = [];
-      const collect = value => {
-        if (Array.isArray(value)) {
-          value.forEach(collect);
-        } else if (value && typeof value === 'object') {
-          if (value.name || value.value) collect(value.name || value.value);
-          else Object.entries(value).forEach(([key, enabled]) => { if (enabled) collect(key); });
-        } else if (typeof value === 'string') {
-          value.split(/[,/|;]/).forEach(part => {
-            const p = part.trim().toLowerCase();
-            if (/^[wubrgc]{2,5}$/.test(p)) values.push(...p);
-            else values.push(p);
-          });
-        }
-      };
-      collect(raw);
+      this.collectColorValues(raw, values);
 
       const aliases = {
         r: 'red', rosso: 'red', red: 'red',
@@ -695,6 +707,38 @@ Vue.createApp({
       const colors = [...new Set(values.map(value => aliases[value]).filter(Boolean))];
       if (colors.length) return colors;
       return Array.isArray(raw) && raw.length === 0 ? ['colorless'] : [];
+    },
+    rawCardColors(b, sources) {
+      if (b.properties && b.properties.mtg_card_colors === 'L') {
+        const info = this.cardInfo[b.scryfall_id];
+        return !info || info.ci === undefined ? undefined : info.ci || 'C';
+      }
+      const keys = ['colors', 'mana_colors', 'mtg_colors', 'color_identity', 'color', 'mana_color', 'mtg_color'];
+      return sources
+        .flatMap(source => keys.map(key => source[key]))
+        .find(value => value !== undefined && value !== null);
+    },
+    collectColorValues(value, output) {
+      if (Array.isArray(value)) {
+        value.forEach(item => this.collectColorValues(item, output));
+        return;
+      }
+      if (value && typeof value === 'object') {
+        if (value.name || value.value) {
+          this.collectColorValues(value.name || value.value, output);
+          return;
+        }
+        Object.entries(value).forEach(([key, enabled]) => {
+          if (enabled) this.collectColorValues(key, output);
+        });
+        return;
+      }
+      if (typeof value !== 'string') return;
+      value.split(/[,/|;]/).forEach(part => {
+        const color = part.trim().toLowerCase();
+        if (/^[wubrgc]{2,5}$/.test(color)) output.push(...color);
+        else output.push(color);
+      });
     },
     colorGroup(b) {
       if (this.rarityKey(b) === OTHER_RARITY) return 'other';
@@ -744,7 +788,7 @@ Vue.createApp({
         this.box = Array.isArray(j) ? j : (j.array || j.ct0_box_items || j.items || []);
         this.boxLoaded = true;
         this.lastUpdate = new Date().toLocaleTimeString('it-IT');
-        this.loadCardInfo();
+        void this.loadCardInfo();
       } catch (e) { if (silent !== true) this.boxError = e.message; }
       this.busy = false;
       this.boxLoading = false;

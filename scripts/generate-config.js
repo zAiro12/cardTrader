@@ -1,5 +1,5 @@
 // Genera config.js per la pubblicazione: URL del backend e versione di build (ora italiana).
-const fs = require('fs');
+const fs = require('node:fs');
 
 const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit',
