@@ -20,11 +20,95 @@
   <div class="app-header">
     <div class="brand">
       <img src="icon.svg" alt="" width="40" height="40">
-      <h1>Stato dei miei ordini</h1>
+      <h1>{{ activePage === 'search' ? 'Cerca carte' : 'Stato dei miei ordini' }}</h1>
     </div>
     <button v-if="canInstall" @click="installApp">Installa app</button>
   </div>
 
+  <nav class="page-nav" aria-label="Navigazione principale">
+    <button :class="{active: activePage === 'orders'}" @click="activePage = 'orders'">I miei ordini</button>
+    <button :class="{active: activePage === 'search'}" @click="activePage = 'search'">
+      Cerca carte <span v-if="wishlist.length" class="nav-count">{{ wishlist.length }}</span>
+    </button>
+  </nav>
+
+  <section v-if="activePage === 'search'" class="card search-page">
+    <div class="search-heading">
+      <div>
+        <h2>Trova la prossima carta da acquistare</h2>
+        <p>Cerca qualsiasi stampa e salva le carte nella tua lista acquisti.</p>
+      </div>
+      <button class="sec" @click="searchMode = searchMode === 'wishlist' ? 'results' : 'wishlist'">
+        {{ searchMode === 'wishlist' ? 'Mostra risultati' : 'Lista acquisti (' + wishlist.length + ')' }}
+      </button>
+    </div>
+
+    <form v-if="searchMode === 'results'" class="search-form" @submit.prevent="searchCards()">
+      <input v-model.trim="searchQuery" type="search" placeholder="Nome carta, es. Lightning Bolt"
+             aria-label="Nome della carta" autocomplete="off">
+      <button type="submit" :disabled="searchLoading || searchQuery.length < 2">
+        {{ searchLoading ? 'Cerco…' : 'Cerca' }}
+      </button>
+    </form>
+    <p v-if="searchError" class="err">{{ searchError }}</p>
+
+    <div v-if="searchMode === 'results' && searchResults.length" class="search-summary">
+      {{ searchTotal ? searchTotal + ' risultati' : searchResults.length + ' risultati' }}
+      <span>· prezzo indicativo da Scryfall</span>
+    </div>
+    <div v-if="searchMode === 'wishlist'" class="search-summary">
+      {{ wishlist.length }} {{ wishlist.length === 1 ? 'carta salvata' : 'carte salvate' }}
+    </div>
+
+    <div v-if="displayedCards.length" class="card-grid">
+      <article v-for="card in displayedCards" :key="card.id" class="search-card">
+        <div class="search-artwork">
+          <img v-if="cardArtwork(card)" :src="cardArtwork(card)" :alt="'Artwork di ' + card.name" loading="lazy">
+          <div v-else class="artwork-placeholder">Artwork non disponibile</div>
+        </div>
+        <div class="search-card-body">
+          <div class="search-card-title">
+            <div>
+              <h3>{{ card.name }}</h3>
+              <span v-if="manaSymbols(card).length" class="mana-cost"
+                    :aria-label="'Costo di mana: ' + manaSymbols(card).map(symbol => symbol.label).join(' ')">
+                <template v-for="symbol in manaSymbols(card)" :key="symbol.key">
+                  <span v-if="symbol.position" class="mana-symbol" :style="{backgroundPosition: symbol.position}"
+                        :title="symbol.label" role="img" :aria-label="symbol.label"></span>
+                  <span v-else class="mana-symbol-text" :title="symbol.label">{{ symbol.label }}</span>
+                </template>
+              </span>
+            </div>
+            <strong class="card-price">{{ searchPrice(card) }}</strong>
+          </div>
+          <p>{{ card.set_name }} · #{{ card.collector_number }}</p>
+          <p class="card-meta">{{ card.type_line }} · {{ searchRarity(card) }}</p>
+          <div class="search-card-actions">
+            <button :class="{sec: isSavedCard(card)}" @click="toggleSavedCard(card)">
+              {{ isSavedCard(card) ? '✓ Salvata' : '+ Salva' }}
+            </button>
+            <a :href="card.scryfall_uri" target="_blank" rel="noopener noreferrer">Dettagli ↗</a>
+          </div>
+        </div>
+      </article>
+    </div>
+
+    <div v-if="searchMode === 'results' && searchNextPage" class="load-more">
+      <button class="sec" @click="searchCards(true)" :disabled="searchLoadingMore">
+        {{ searchLoadingMore ? 'Carico…' : 'Carica altri risultati' }}
+      </button>
+    </div>
+    <p v-else-if="searchMode === 'results' && searchAttempted && !searchLoading && !searchResults.length">
+      Nessuna carta trovata. Prova con un nome diverso o meno preciso.
+    </p>
+    <div v-else-if="searchMode === 'wishlist' && !wishlist.length" class="empty-state">
+      <h3>La tua lista acquisti è vuota</h3>
+      <p>Cerca una carta e premi “Salva” per ritrovarla qui.</p>
+      <button @click="searchMode = 'results'">Cerca carte</button>
+    </div>
+  </section>
+
+  <div v-show="activePage === 'orders'">
   <div class="card notifications">
     <div>
       <h2>Notifiche di stato</h2>
@@ -212,6 +296,7 @@
       </tr>
     </table>
     <p v-else-if="!loading">Nessun ordine trovato.</p>
+  </div>
   </div>
 </main>
 <footer class="site-footer">

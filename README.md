@@ -14,6 +14,7 @@ PWA per seguire lo stato dei tuoi ordini e degli articoli **CardTrader Zero** tr
 - Nome delle carte affiancato dal costo di mana (simboli da `Mana.svg`, ibridi inclusi, recuperato da Scryfall tramite `scryfall_id` e memorizzato nel browser) e dalla rarità abbreviata (C, U, R, M, L).
 - Filtri per stato, rarità, espansione e colore mana, oltre a ricerca, ordinamento (crescente/decrescente) e raggruppamento per stato, chi spedisce, rarità o colore mana, con gruppi comprimibili.
 - Filtri, ricerca, ordinamento e raggruppamento vengono **ricordati** alla riapertura dell'app (salvati nel browser).
+- Ricerca delle carte tramite Scryfall con artwork, costo di mana, prezzo indicativo e lista acquisti salvata nel browser.
 - PWA installabile (Android, desktop, iOS), apertura offline dell'interfaccia.
 - Notifiche push Web Push (VAPID), attivabili da più dispositivi.
 - Versione di pubblicazione nel footer (`v.AAAA.MM.GG-HHMM`, ora italiana).

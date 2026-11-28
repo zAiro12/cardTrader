@@ -3,6 +3,7 @@ const BUILD_VERSION = (window.APP_CONFIG && window.APP_CONFIG.buildVersion) || '
 
 const VIEW_KEY = 'cardtrader-view';
 const CARD_CACHE_KEY = 'cardtrader-scryfall-v3';
+const WISHLIST_KEY = 'cardtrader-wishlist-v1';
 const RARITY_ORDER = ['C', 'U', 'R', 'M', 'L'];
 const OTHER_RARITY = 'Altro';
 const VIEW_FIELDS = [
@@ -12,6 +13,10 @@ const VIEW_FIELDS = [
 
 Vue.createApp({
   data: () => ({ orders: [], order: null, idInput: '', error: '', loading: false, lastUpdate: '',
+    activePage: 'orders', searchMode: 'results',
+    searchQuery: '', searchResults: [], wishlist: [], searchError: '',
+    searchLoading: false, searchLoadingMore: false, searchAttempted: false,
+    searchNextPage: '', searchTotal: 0,
     buildVersion: BUILD_VERSION,
     canInstall: false, installPrompt: null,
     notificationSupported: 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window,
@@ -39,6 +44,15 @@ Vue.createApp({
       { key: 'cancelled', label: 'Annullato', color: '#dc2626' }] }),
   created() {
     try { this.cardInfo = JSON.parse(localStorage.getItem(CARD_CACHE_KEY) || '{}') || {}; } catch (e) { /* cache non valida: ignorata */ }
+    try {
+      const saved = JSON.parse(localStorage.getItem(WISHLIST_KEY) || '[]');
+      this.wishlist = Array.isArray(saved) ? saved.filter(card => card && card.id && card.name) : [];
+    } catch (e) { /* lista acquisti non valida: ignorata */ }
+    this.$watch('wishlist', value => {
+      try { localStorage.setItem(WISHLIST_KEY, JSON.stringify(value)); } catch (e) {
+        this.searchError = 'Impossibile salvare la lista acquisti: lo spazio del browser non è disponibile.';
+      }
+    }, { deep: true });
     try {
       const s = JSON.parse(localStorage.getItem(VIEW_KEY) || '{}');
       VIEW_FIELDS.forEach(k => { if (s[k] !== undefined) this[k] = s[k]; });
@@ -72,6 +86,9 @@ Vue.createApp({
     });
   },
   computed: {
+    displayedCards() {
+      return this.searchMode === 'wishlist' ? this.wishlist : this.searchResults;
+    },
     counts() { const c = {}; this.box.forEach(b => { const k = this.st(b).key; c[k] = (c[k] || 0) + 1; }); return c; },
     totalValue() {
       const t = this.box.reduce((s, b) => s + ((b.buyer_price && b.buyer_price.cents) || 0) * this.qty(b), 0);
@@ -168,6 +185,101 @@ Vue.createApp({
     }
   },
   methods: {
+    async searchCards(more = false) {
+      if (this.searchLoading || this.searchLoadingMore) return;
+      const query = this.searchQuery.trim();
+      const nextPage = more ? this.searchNextPage : '';
+      if (!more && query.length < 2) {
+        this.searchError = 'Inserisci almeno due caratteri per cercare una carta.';
+        return;
+      }
+      if (more && !nextPage) return;
+
+      if (more) this.searchLoadingMore = true;
+      else {
+        this.searchLoading = true;
+        this.searchResults = [];
+        this.searchTotal = 0;
+        this.searchNextPage = '';
+        this.searchAttempted = true;
+      }
+      this.searchError = '';
+      this.searchMode = 'results';
+
+      try {
+        const url = nextPage ||
+          `https://api.scryfall.com/cards/search?q=${encodeURIComponent(query)}&unique=prints&order=eur`;
+        const response = await fetch(url, { headers: { Accept: 'application/json' } });
+        const payload = await response.json().catch(() => ({}));
+        if (response.status === 404) {
+          this.searchResults = [];
+          this.searchTotal = 0;
+          this.searchNextPage = '';
+          return;
+        }
+        if (!response.ok) {
+          throw new Error(payload.details || `Scryfall ha risposto con errore ${response.status}.`);
+        }
+        const cards = (payload.data || []).map(card => this.normalizeSearchCard(card));
+        this.searchResults = more ? [...this.searchResults, ...cards] : cards;
+        this.searchTotal = payload.total_cards || this.searchResults.length;
+        this.searchNextPage = payload.has_more ? payload.next_page : '';
+      } catch (error) {
+        this.searchError = `Ricerca non riuscita: ${error.message}`;
+      } finally {
+        this.searchLoading = false;
+        this.searchLoadingMore = false;
+      }
+    },
+    normalizeSearchCard(card) {
+      const face = (card.card_faces || [])[0] || {};
+      const prices = card.prices || {};
+      return {
+        id: card.id,
+        name: card.name,
+        mana_cost: card.mana_cost || face.mana_cost || '',
+        type_line: card.type_line || face.type_line || '',
+        rarity: card.rarity || '',
+        set_name: card.set_name || '',
+        collector_number: card.collector_number || '',
+        image_normal: (card.image_uris && card.image_uris.normal) || (face.image_uris && face.image_uris.normal) || '',
+        prices: {
+          eur: prices.eur || '',
+          eur_foil: prices.eur_foil || '',
+          usd: prices.usd || '',
+          usd_foil: prices.usd_foil || '',
+        },
+        scryfall_uri: card.scryfall_uri || `https://scryfall.com/card/${card.set}/${card.collector_number}`,
+      };
+    },
+    isSavedCard(card) {
+      return this.wishlist.some(saved => saved.id === card.id);
+    },
+    toggleSavedCard(card) {
+      if (this.isSavedCard(card)) {
+        this.wishlist = this.wishlist.filter(saved => saved.id !== card.id);
+      } else {
+        this.wishlist = [{ ...card }, ...this.wishlist];
+      }
+      this.searchError = '';
+    },
+    cardArtwork(card) {
+      return card.image_normal || '';
+    },
+    searchPrice(card) {
+      const prices = card.prices || {};
+      if (prices.eur) return `${Number(prices.eur).toLocaleString('it-IT', { minimumFractionDigits: 2 })} €`;
+      if (prices.eur_foil) return `${Number(prices.eur_foil).toLocaleString('it-IT', { minimumFractionDigits: 2 })} € foil`;
+      if (prices.usd) return `$${Number(prices.usd).toLocaleString('it-IT', { minimumFractionDigits: 2 })}`;
+      return 'Prezzo n/d';
+    },
+    searchRarity(card) {
+      const labels = {
+        common: 'Comune', uncommon: 'Non comune', rare: 'Rara',
+        mythic: 'Mitica', special: 'Speciale', bonus: 'Bonus',
+      };
+      return labels[card.rarity] || card.rarity || 'Rarità n/d';
+    },
     async refreshNotifications() {
       if (!this.notificationSupported) return;
       this.notificationError = false;
