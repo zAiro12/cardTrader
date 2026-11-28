@@ -15,6 +15,7 @@ PWA per seguire lo stato dei tuoi ordini e degli articoli **CardTrader Zero** tr
 - Filtri per stato, rarità, espansione e colore mana, oltre a ricerca, ordinamento (crescente/decrescente) e raggruppamento per stato, chi spedisce, rarità o colore mana, con gruppi comprimibili.
 - Filtri, ricerca, ordinamento e raggruppamento vengono **ricordati** alla riapertura dell'app (salvati nel browser).
 - Ricerca delle carte tramite Scryfall con artwork, costo di mana, filtri per espansione/stile/rarità/colore/lingua/foil e prezzi reali del marketplace CardTrader; lista acquisti salvata nel browser.
+- Ricerca, filtri, risultati e ultima pagina aperta vengono ricordati nel browser; i prezzi CardTrader compaiono progressivamente man mano che arrivano.
 - PWA installabile (Android, desktop, iOS), apertura offline dell'interfaccia.
 - Notifiche push Web Push (VAPID), attivabili da più dispositivi.
 - Versione di pubblicazione nel footer (`v.AAAA.MM.GG-HHMM`, ora italiana).

@@ -4,12 +4,20 @@ const BUILD_VERSION = (window.APP_CONFIG && window.APP_CONFIG.buildVersion) || '
 const VIEW_KEY = 'cardtrader-view';
 const CARD_CACHE_KEY = 'cardtrader-scryfall-v3';
 const WISHLIST_KEY = 'cardtrader-wishlist-v1';
+const SEARCH_STATE_KEY = 'cardtrader-search-v1';
 const RARITY_ORDER = ['C', 'U', 'R', 'M', 'L'];
 const OTHER_RARITY = 'Altro';
 const VIEW_FIELDS = [
   'filter', 'q', 'sort', 'dir', 'groupBy', 'collapsed',
   'rarityFilter', 'expansionFilter', 'colorFilter',
 ];
+const SEARCH_STATE_FIELDS = [
+  'activePage', 'searchMode', 'searchQuery', 'searchResults',
+  'searchAttempted', 'searchNextPage', 'searchTotal',
+  'searchSet', 'searchTreatment', 'searchRarity', 'searchColor',
+  'searchLanguage', 'searchFoil', 'searchSort',
+];
+let searchSaveTimer = null;
 
 Vue.createApp({
   data: () => ({ orders: [], order: null, idInput: '', error: '', loading: false, lastUpdate: '',
@@ -20,7 +28,7 @@ Vue.createApp({
     searchRequestId: 0,
     cardSets: [], searchSet: '', searchTreatment: '', searchRarity: '',
     searchColor: '', searchLanguage: '', searchFoil: '', searchSort: 'released',
-    cardTraderLoading: false, cardTraderLoaded: 0, searchPriceError: '',
+    cardTraderLoading: false, cardTraderLoaded: 0, cardTraderPending: 0, searchPriceError: '',
     buildVersion: BUILD_VERSION,
     canInstall: false, installPrompt: null,
     notificationSupported: 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window,
@@ -58,6 +66,16 @@ Vue.createApp({
       }
     }, { deep: true });
     try {
+      const saved = JSON.parse(localStorage.getItem(SEARCH_STATE_KEY) || '{}');
+      SEARCH_STATE_FIELDS.forEach(key => {
+        if (saved[key] !== undefined) this[key] = saved[key];
+      });
+      if (!Array.isArray(this.searchResults)) this.searchResults = [];
+      if (!['orders', 'search'].includes(this.activePage)) this.activePage = 'orders';
+      if (!['results', 'wishlist'].includes(this.searchMode)) this.searchMode = 'results';
+    } catch (e) { /* ricerca salvata non valida: ignorata */ }
+    SEARCH_STATE_FIELDS.forEach(key => this.$watch(key, this.saveSearchState, { deep: true }));
+    try {
       const s = JSON.parse(localStorage.getItem(VIEW_KEY) || '{}');
       VIEW_FIELDS.forEach(k => { if (s[k] !== undefined) this[k] = s[k]; });
     } catch (e) { /* preferenze non valide: ignorate */ }
@@ -89,6 +107,7 @@ Vue.createApp({
       this.installPrompt = null;
       this.canInstall = false;
     });
+    window.addEventListener('beforeunload', () => this.saveSearchStateNow());
   },
   computed: {
     displayedCards() {
@@ -200,6 +219,20 @@ Vue.createApp({
     }
   },
   methods: {
+    saveSearchState() {
+      clearTimeout(searchSaveTimer);
+      searchSaveTimer = setTimeout(() => this.saveSearchStateNow(), 200);
+    },
+    saveSearchStateNow() {
+      clearTimeout(searchSaveTimer);
+      const state = {};
+      SEARCH_STATE_FIELDS.forEach(key => { state[key] = this[key]; });
+      try {
+        localStorage.setItem(SEARCH_STATE_KEY, JSON.stringify(state));
+      } catch (error) {
+        this.searchError = 'Ricerca troppo grande da salvare nel browser.';
+      }
+    },
     async loadCardSets() {
       try {
         const response = await fetch('https://api.scryfall.com/sets', {
@@ -314,16 +347,29 @@ Vue.createApp({
     async loadCardTraderPrices(cards, requestId) {
       if (!cards.length) return;
       const foil = this.searchFoil === '' ? null : this.searchFoil === 'foil';
+      const language = this.searchLanguage;
+      const groups = new Map();
+      cards.forEach(card => {
+        if (!groups.has(card.set)) groups.set(card.set, []);
+        groups.get(card.set).push(card);
+      });
+      const batches = [];
+      groups.forEach(group => {
+        for (let index = 0; index < group.length; index += 24) {
+          batches.push(group.slice(index, index + 24));
+        }
+      });
+      this.cardTraderPending += batches.length;
       this.cardTraderLoading = true;
-      try {
-        for (let index = 0; index < cards.length; index += 24) {
-          const batch = cards.slice(index, index + 24);
+
+      await Promise.allSettled(batches.map(async batch => {
+        try {
           const response = await fetch(API_BASE + '/api/cardtrader/prices', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
             body: JSON.stringify({
               cards: batch.map(card => ({ id: card.id, set: card.set })),
-              language: this.searchLanguage,
+              language,
               foil,
             }),
           });
@@ -333,17 +379,28 @@ Vue.createApp({
           const prices = payload.prices || {};
           this.searchResults = this.searchResults.map(card =>
             prices[card.id] ? { ...card, cardtrader: prices[card.id] } : card);
+          this.wishlist = this.wishlist.map(card =>
+            prices[card.id] ? { ...card, cardtrader: prices[card.id] } : card);
           this.cardTraderLoaded += Object.keys(prices).length;
           if (payload.issues && payload.issues.length) {
             this.searchPriceError = `Prezzi non disponibili per alcune stampe (${payload.issues.length}).`;
           }
+        } catch (error) {
+          if (requestId === this.searchRequestId) {
+            this.searchPriceError = `Prezzi CardTrader non disponibili: ${error.message}`;
+          }
+        } finally {
+          this.cardTraderPending = Math.max(0, this.cardTraderPending - 1);
+          this.cardTraderLoading = this.cardTraderPending > 0;
         }
-      } catch (error) {
-        if (requestId !== this.searchRequestId) return;
-        this.searchPriceError = `Prezzi CardTrader non disponibili: ${error.message}`;
-      } finally {
-        if (requestId === this.searchRequestId) this.cardTraderLoading = false;
-      }
+      }));
+    },
+    async refreshWishlistPrices() {
+      if (!this.wishlist.length || this.cardTraderLoading) return;
+      this.searchRequestId += 1;
+      this.cardTraderLoaded = 0;
+      this.searchPriceError = '';
+      await this.loadCardTraderPrices(this.wishlist, this.searchRequestId);
     },
     isSavedCard(card) {
       return this.wishlist.some(saved => saved.id === card.id);

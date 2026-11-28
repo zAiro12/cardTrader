@@ -38,9 +38,15 @@
         <h2>Trova la prossima carta da acquistare</h2>
         <p>Cerca qualsiasi stampa e salva le carte nella tua lista acquisti.</p>
       </div>
-      <button class="sec" @click="searchMode = searchMode === 'wishlist' ? 'results' : 'wishlist'">
-        {{ searchMode === 'wishlist' ? 'Mostra risultati' : 'Lista acquisti (' + wishlist.length + ')' }}
-      </button>
+      <div class="search-heading-actions">
+        <button v-if="searchMode === 'wishlist' && wishlist.length" class="sec"
+                @click="refreshWishlistPrices" :disabled="cardTraderLoading">
+          {{ cardTraderLoading ? 'Aggiorno prezzi…' : 'Aggiorna prezzi' }}
+        </button>
+        <button class="sec" @click="searchMode = searchMode === 'wishlist' ? 'results' : 'wishlist'">
+          {{ searchMode === 'wishlist' ? 'Mostra risultati' : 'Lista acquisti (' + wishlist.length + ')' }}
+        </button>
+      </div>
     </div>
 
     <form v-if="searchMode === 'results'" class="search-form" @submit.prevent="searchCards()">
