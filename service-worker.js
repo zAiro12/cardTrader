@@ -1,8 +1,11 @@
-const CACHE_NAME = 'cardtrader-pwa-v21';
+const CACHE_NAME = 'cardtrader-pwa-v23';
 const BASE = new URL('./', self.location).pathname;
 const APP_SHELL = ['', 'index.html', 'style.css', 'config.js', 'main.js', 'manifest.webmanifest',
   'icon-192.png', 'icon-512.png', 'apple-touch-icon.png', 'app-icon-180.png', 'app-icon-192.png', 'app-icon-512.png', 'icon.svg',
-  'Mana.svg'].map(file => BASE + file);
+  'Mana.svg', 'pokemon.js',
+  ...['grass', 'fire', 'water', 'electric', 'psychic', 'fighting', 'dark', 'steel', 'fairy', 'dragon', 'normal']
+    .map(type => `pokemonEnergyIcon/${type}.svg`),
+  ...['item', 'supporter', 'stadium', 'tool'].map(type => `pokemonTrainerIcon/${type}.svg`)].map(file => BASE + file);
 const VUE_URL = 'https://unpkg.com/vue@3.5.46/dist/vue.global.prod.js';
 
 self.addEventListener('install', event => {

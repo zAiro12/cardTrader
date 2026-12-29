@@ -11,6 +11,9 @@ PWA per seguire lo stato dei tuoi ordini e degli articoli **CardTrader Zero** tr
 
 - Elenco ordini e dettaglio per ID (`/orders`, `/orders/{id}`).
 - Dashboard CardTrader Zero: stati *Prevendita, In arrivo (con flag In ritardo), Arrivato in box, Reso, Annullato*, conteggi e valore totale.
+- Filtro per tipologia di carte (Magic, Pokémon, …) con numero di articoli e valore totale di ciascuna.
+- Carte Pokémon con indicazione *ex*, *Mega* o *Mega ex* e icona colorata del tipo di energia (dati da [TCGdex](https://tcgdex.dev), icone in `pokemonEnergyIcon/`).
+- Carte Allenatore Pokémon con icona per *Strumento*, *Aiuto*, *Stadio* o *Oggetto Pokémon* (icone in `pokemonTrainerIcon/`).
 - Nome delle carte affiancato dal costo di mana (simboli da `Mana.svg`, ibridi inclusi, recuperato da Scryfall tramite `scryfall_id` e memorizzato nel browser) e dalla rarità abbreviata (C, U, R, M, L).
 - Filtri per stato, rarità, espansione e colore mana, oltre a ricerca, ordinamento (crescente/decrescente) e raggruppamento per stato, chi spedisce, rarità o colore mana, con gruppi comprimibili.
 - Filtri, ricerca, ordinamento e raggruppamento vengono **ricordati** alla riapertura dell'app (salvati nel browser).
@@ -35,6 +38,7 @@ GitHub Actions (cron ogni 10 min → /api/push/check)
 | File | Ruolo |
 | --- | --- |
 | `index.html`, `style.css`, `main.js` | Interfaccia Vue 3 |
+| `pokemon.js` | Variante, energia e tipo Allenatore delle carte Pokémon |
 | `service-worker.js`, `manifest.webmanifest`, `app-icon-*.png` | PWA, cache, push, icone |
 | `server.js` | Server Node: static, proxy CardTrader, endpoint push, polling |
 | `api/[...path].js` | Entry point Vercel che riusa `server.js` |

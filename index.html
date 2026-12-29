@@ -15,7 +15,7 @@
 <script src="https://unpkg.com/vue@3.5.46/dist/vue.global.prod.js"
         integrity="sha384-yecw277Z8jRxFMq9QvJlrTKbJ6Mcsm0nsMCf2mi3CfQq3a/i6NGzlaiHHcp7RDir"
         crossorigin="anonymous"></script>
-<link rel="stylesheet" href="style.css?v=11">
+<link rel="stylesheet" href="style.css?v=13">
 </head>
 <body>
 <div id="app"><main>
@@ -294,11 +294,18 @@
     <p v-if="boxError" class="err">{{ boxError }}</p>
     <div class="stats" v-if="box.length">
       <div class="stat" :class="{on: filter==='all'}" @click="filter='all'">
-        <b>{{ box.length }}</b><span>Tutti</span></div>
+        <b>{{ gameItems.length }}</b><span>Tutti</span></div>
       <div class="stat" v-for="s in STATUSES" :key="s.key" :class="{on: filter===s.key}"
            :style="{borderColor:s.color}" @click="filter = filter===s.key ? 'all' : s.key">
         <b :style="{color:s.color}">{{ counts[s.key] || 0 }}</b><span>{{ s.label }}</span></div>
       <div class="stat"><b>{{ totalValue }}</b><span>Valore totale</span></div>
+    </div>
+    <div class="stats game-stats" v-if="box.length" role="group" aria-label="Filtra per tipologia di carte">
+      <button type="button" class="stat" :class="{on: !activeGame}" :aria-pressed="!activeGame" @click="selectGame('')">
+        <b>{{ box.length }}</b><span>Tutte le tipologie · {{ boxValue }}</span></button>
+      <button type="button" class="stat" v-for="game in games" :key="game.key" :class="{on: activeGame === game.key}"
+              :aria-pressed="activeGame === game.key" @click="selectGame(game.key)">
+        <b>{{ game.count }}</b><span>{{ game.label }} · {{ game.total }}</span></button>
     </div>
     <div class="row" v-if="box.length" style="margin:12px 0">
       <label class="sr-only" for="box-query">Cerca negli articoli</label>
@@ -328,8 +335,8 @@
         <option value="">Tutte le espansioni</option>
         <option v-for="expansion in expansions" :key="expansion" :value="expansion">{{ expansion }}</option>
       </select>
-      <label class="sr-only" for="color-filter">Filtra per colore</label>
-      <select id="color-filter" v-model="colorFilter">
+      <label class="sr-only" for="color-filter" v-if="showManaColors">Filtra per colore</label>
+      <select id="color-filter" v-model="colorFilter" v-if="showManaColors">
         <option value="">Tutti i colori</option>
         <option v-for="color in COLORS" :key="color.key" :value="color.key">{{ color.label }}</option>
       </select>
@@ -360,6 +367,13 @@
             </template>
           </span>
           <span v-if="rarityName(b)" class="rarity-code" :title="rarityLabel(b)">{{ rarityName(b) }}</span>
+          <span v-if="pokemonVariant(b)" class="rarity-code pokemon-variant">{{ pokemonVariant(b) }}</span>
+          <span v-for="energy in pokemonEnergies(b)" :key="energy.icon" class="energy" :style="{background: energy.color}"
+                :title="'Energia ' + energy.label">
+            <img :src="'pokemonEnergyIcon/' + energy.icon + '.svg'" :alt="'Energia ' + energy.label" width="13" height="13">
+          </span>
+          <img v-if="pokemonTrainer(b)" class="trainer-icon" :src="'pokemonTrainerIcon/' + pokemonTrainer(b).icon + '.svg'"
+               :alt="pokemonTrainer(b).label" :title="pokemonTrainer(b).label" width="18" height="18">
           <small> · {{ expName(b) }}
             <template v-if="cardColors(b).length">· {{ cardColors(b).map(colorLabel).join(', ') }}</template>
             <template v-if="b.quantity">· {{ qty(b) }}×</template>
@@ -407,6 +421,7 @@
 </footer></div>
 
 <script src="config.js"></script>
+<script src="pokemon.js"></script>
 <script src="main.js"></script>
 </body>
 </html>

@@ -11,11 +11,14 @@ const VIEW_KEY = 'cardtrader-view';
 const CARD_CACHE_KEY = 'cardtrader-scryfall-v3';
 const WISHLIST_KEY = 'cardtrader-wishlist-v1';
 const SEARCH_STATE_KEY = 'cardtrader-search-v1';
+const POKEMON_CACHE_KEY = 'cardtrader-pokemon-v2';
+const lookupPokemon = PokemonCards.createLookup((url, options) => fetch(url, options));
+let pokemonRetryAt = 0;
 const RARITY_ORDER = new Set(['C', 'U', 'R', 'M', 'L']);
 const OTHER_RARITY = 'Altro';
 const VIEW_FIELDS = [
   'filter', 'q', 'sort', 'dir', 'groupBy', 'collapsed',
-  'rarityFilter', 'expansionFilter', 'colorFilter',
+  'rarityFilter', 'expansionFilter', 'colorFilter', 'gameFilter',
 ];
 const SEARCH_STATE_FIELDS = [
   'activePage', 'searchMode', 'searchQuery', 'searchResults',
@@ -43,7 +46,8 @@ Vue.createApp({
     box: [], boxError: '', boxLoading: false, busy: false, boxLoaded: false,
     cardInfo: {}, cardInfoLoading: false,
     groupBy: '', filter: 'all', q: '', sort: 'paid', dir: -1, collapsed: {}, open: null,
-    rarityFilter: '', expansionFilter: '', colorFilter: '',
+    rarityFilter: '', expansionFilter: '', colorFilter: '', gameFilter: '',
+    gameNames: {}, pokemonInfo: {}, pokemonLoading: false,
     showExport: false,
     exp: { status: 'all', seller: '', q: '', format: 'text', withExp: false, merge: true, copied: false },
     COLORS: [
@@ -62,6 +66,7 @@ Vue.createApp({
       { key: 'cancelled', label: 'Annullato', color: '#dc2626' }] }),
   created() {
     try { this.cardInfo = JSON.parse(localStorage.getItem(CARD_CACHE_KEY) || '{}') || {}; } catch (e) { /* cache non valida: ignorata */ }
+    try { this.pokemonInfo = JSON.parse(localStorage.getItem(POKEMON_CACHE_KEY) || '{}') || {}; } catch (e) { /* cache non valida: ignorata */ }
     try {
       const saved = JSON.parse(localStorage.getItem(WISHLIST_KEY) || '[]');
       this.wishlist = Array.isArray(saved) ? saved.filter(card => card && card.id && card.name) : [];
@@ -92,6 +97,7 @@ Vue.createApp({
   },
   mounted() {
     this.loadList();
+    this.loadGames();
     this.loadBox();
     this.loadCardSets();
     setInterval(() => this.loadBox(true), 5000);
@@ -131,10 +137,23 @@ Vue.createApp({
       }
       return cards;
     },
-    counts() { const c = {}; this.box.forEach(b => { const k = this.st(b).key; c[k] = (c[k] || 0) + 1; }); return c; },
-    totalValue() {
-      const t = this.box.reduce((s, b) => s + ((b.buyer_price && b.buyer_price.cents) || 0) * this.qty(b), 0);
-      return (t / 100).toLocaleString('it-IT', { style: 'currency', currency: 'EUR' });
+    counts() { const c = {}; this.gameItems.forEach(b => { const k = this.st(b).key; c[k] = (c[k] || 0) + 1; }); return c; },
+    totalValue() { return this.itemsValue(this.gameItems); },
+    boxValue() { return this.itemsValue(this.box); },
+    games() {
+      const m = new Map();
+      this.box.forEach(b => {
+        const key = this.gameKey(b);
+        if (!m.has(key)) m.set(key, []);
+        m.get(key).push(b);
+      });
+      return [...m].map(([key, items]) => ({ key, label: this.gameLabel(items[0]), count: items.length, total: this.itemsValue(items) }))
+        .sort((a, b) => b.count - a.count);
+    },
+    activeGame() { return this.games.some(g => g.key === this.gameFilter) ? this.gameFilter : ''; },
+    gameItems() { return this.activeGame ? this.box.filter(b => this.gameKey(b) === this.activeGame) : this.box; },
+    showManaColors() {
+      return !this.activeGame || this.gameItems.some(b => /magic/i.test(this.gameLabel(b)));
     },
     groups() {
       const fmt = c => (c / 100).toLocaleString('it-IT', { style: 'currency', currency: 'EUR' });
@@ -165,11 +184,11 @@ Vue.createApp({
         .sort((a, b) => a.localeCompare(b, 'it'));
     },
     rarities() {
-      const present = new Set(this.box.map(b => this.rarityKey(b)));
+      const present = new Set(this.gameItems.map(b => this.rarityKey(b)));
       return [...RARITY_ORDER, OTHER_RARITY].filter(r => present.has(r));
     },
     expansions() {
-      return [...new Set(this.box.map(b => this.expName(b)).filter(Boolean))]
+      return [...new Set(this.gameItems.map(b => this.expName(b)).filter(Boolean))]
         .sort((a, b) => a.localeCompare(b, 'it'));
     },
     exportRows() {
@@ -202,7 +221,7 @@ Vue.createApp({
     },
     shown() {
       const q = this.q.toLowerCase();
-      let l = this.box.filter(b => (this.filter === 'all' || this.st(b).key === this.filter) &&
+      let l = this.gameItems.filter(b => (this.filter === 'all' || this.st(b).key === this.filter) &&
         (!this.rarityFilter || this.rarityKey(b) === this.rarityFilter) &&
         (!this.expansionFilter || this.expName(b) === this.expansionFilter) &&
         (!this.colorFilter || this.cardColors(b).includes(this.colorFilter)) &&
@@ -220,6 +239,69 @@ Vue.createApp({
     }
   },
   methods: {
+    itemsValue(items) {
+      const cents = items.reduce((s, b) => s + ((b.buyer_price && b.buyer_price.cents) || 0) * this.qty(b), 0);
+      return (cents / 100).toLocaleString('it-IT', { style: 'currency', currency: 'EUR' });
+    },
+    gameKey(b) { return b.game_id == null ? 'unknown' : String(b.game_id); },
+    gameLabel(b) {
+      if (this.gameNames[b.game_id]) return this.gameNames[b.game_id];
+      const keys = Object.keys(b.properties || {});
+      if (keys.some(key => key.startsWith('pokemon_'))) return 'Pokémon';
+      if (keys.some(key => key.startsWith('mtg_'))) return 'Magic: the Gathering';
+      return b.game_id == null ? 'Altro' : `Gioco ${b.game_id}`;
+    },
+    selectGame(key) {
+      this.gameFilter = this.gameFilter === key ? '' : key;
+      this.rarityFilter = '';
+      this.expansionFilter = '';
+      this.colorFilter = '';
+    },
+    async loadGames() {
+      try {
+        const j = await this.api('/games');
+        const list = Array.isArray(j) ? j : (j.array || j.games || []);
+        this.gameNames = Object.fromEntries(list.map(game => [game.id, game.display_name || game.name]));
+        void this.loadPokemonInfo();
+      } catch (e) { console.warn('Elenco giochi CardTrader non disponibile:', e); }
+    },
+    isPokemon(b) { return /pok[eé]mon/i.test(this.gameLabel(b)); },
+    pokemonQuery(b) {
+      return { name: b.name || '', expansion: this.expName(b), number: (b.properties && b.properties.collector_number) || '' };
+    },
+    pokemonKey(b) { return Object.values(this.pokemonQuery(b)).join('|'); },
+    pokemonVariant(b) {
+      if (!this.isPokemon(b)) return '';
+      const info = this.pokemonInfo[this.pokemonKey(b)];
+      return PokemonCards.variant(b.name, info && info.category);
+    },
+    pokemonEnergies(b) {
+      if (!this.isPokemon(b)) return [];
+      const info = this.pokemonInfo[this.pokemonKey(b)];
+      return ((info && info.types) || []).map(type => PokemonCards.ENERGIES[type]).filter(Boolean);
+    },
+    pokemonTrainer(b) {
+      if (!this.isPokemon(b)) return null;
+      const info = this.pokemonInfo[this.pokemonKey(b)];
+      return (info && PokemonCards.TRAINERS[info.trainerType]) || null;
+    },
+    async loadPokemonInfo() {
+      if (this.pokemonLoading || Date.now() < pokemonRetryAt) return;
+      const pending = new Map(this.box.filter(b => this.isPokemon(b) && !this.pokemonInfo[this.pokemonKey(b)])
+        .map(b => [this.pokemonKey(b), this.pokemonQuery(b)]));
+      if (!pending.size) return;
+      this.pokemonLoading = true;
+      try {
+        for (const [key, query] of pending) {
+          this.pokemonInfo[key] = await lookupPokemon(query);
+        }
+      } catch (e) {
+        pokemonRetryAt = Date.now() + 60_000;
+        console.warn('Tipo di energia Pokémon non disponibile:', e);
+      }
+      try { localStorage.setItem(POKEMON_CACHE_KEY, JSON.stringify(this.pokemonInfo)); } catch (e) { /* storage non disponibile */ }
+      this.pokemonLoading = false;
+    },
     groupKey(item) {
       if (this.groupBy === 'status') return this.st(item).key;
       if (this.groupBy === 'rarity') return this.rarityKey(item);
@@ -789,6 +871,8 @@ Vue.createApp({
         this.boxLoaded = true;
         this.lastUpdate = new Date().toLocaleTimeString('it-IT');
         void this.loadCardInfo();
+        if (!Object.keys(this.gameNames).length && silent !== true) void this.loadGames();
+        void this.loadPokemonInfo();
       } catch (e) { if (silent !== true) this.boxError = e.message; }
       this.busy = false;
       this.boxLoading = false;

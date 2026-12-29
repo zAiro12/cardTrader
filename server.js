@@ -514,7 +514,8 @@ function serveStatic(pathname, res) {
   };
   const name = pathname === '/' ? 'index.html' : path.basename(pathname);
   const ext = path.extname(name);
-  const file = path.join(__dirname, name);
+  const folder = ['pokemonEnergyIcon', 'pokemonTrainerIcon'].find(dir => pathname.startsWith(`/${dir}/`)) || '';
+  const file = path.join(__dirname, folder, name);
   if (!types[ext] || !fs.existsSync(file) || name === 'server.js') {
     res.writeHead(404); return res.end('Not found');
   }
